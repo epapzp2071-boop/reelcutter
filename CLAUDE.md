@@ -47,6 +47,9 @@ reelcutter/
 ├─ requirements.txt
 ├─ .env.example              # LLM_PROVIDER=claude_cli, CLAUDE_MODEL=  (API 키 없음)
 ├─ app.py                    # Streamlit 진입점 (화면만)
+├─ setup.bat / setup.ps1     # 새 PC 원클릭 설치 (Python·ffmpeg·Claude Code·패키지·.env·로그인 확인). ps1은 UTF-8 BOM + CRLF
+├─ run.bat                   # 실행 (브라우저 자동 열기)
+├─ .streamlit/config.toml    # headless(첫 실행 이메일 질문 방지), 사용 통계 끔
 ├─ core/
 │  ├─ ffmpeg_utils.py        # ffmpeg/ffprobe 호출, 경로 처리
 │  ├─ silence.py             # 무음 감지 → 컷 목록
@@ -100,6 +103,7 @@ reelcutter/
 ```
 - 끼워넣기 `{"file", "at"(원본 시간), "length", "src_in", "audio"}` — 원본 `at` 지점에 파일의 `[src_in, src_in+length]`를 이어 붙인다. 사진이면 `length`초 동안 정지 화면.
 - 화면 덮기 `{"file", "start", "end"(원본 시간), "src_in"}` — 그 동안 화면만 바꾸고 소리·자막은 원본 그대로.
+- (개정 2026-10-12) **다른 위치·다른 PC 이어받기**: `source_size`(원본 파일 크기)를 저장한다. `Project.for_video`는 경로가 같거나 **파일 이름 + 크기**가 같으면 같은 원본으로 보고 이어받고, 예전 원본 폴더 기준 상대 위치로 SRT·끼워넣기·덮기·폰트 경로를 자동 수정한다(`relocate`). 못 찾은 파일은 화면에서 폴더 검색(`find_in_folder`, 같은 파일 이름) 또는 개별 지정(`replace_path`)으로 다시 연결한다. 폰트는 이 PC에 설치된 같은 이름의 폰트 파일로 바꾼다. 이름만 같은 다른 영상이면 `이름 (2)` 폴더를 써서 기존 작업을 덮어쓰지 않는다.
 - 화면에서는 **릴스 시간**으로 입력받고 `Plan.orig_of_out`으로 원본 시간으로 바꿔 저장한다 (원칙 1). 끼워넣은 영상 안의 시점은 그 끼워넣기 위치로 붙는다.
 
 ### 4.2 릴스 후보 (AI 출력) — `prompts/highlight_schema.json`
