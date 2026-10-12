@@ -1,0 +1,192 @@
+"""프로젝트 파일 workspace/<name>/project.json 읽기/쓰기. 원본은 건드리지 않는다."""
+import json
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE = ROOT / "workspace"
+
+
+def safe_name(text: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text).strip(" .")
+    return name[:80] or "project"
+
+
+@dataclass
+class Project:
+    source_video: str
+    duration: float = 0.0
+    silence_params: dict = field(default_factory=dict)
+    cuts: list = field(default_factory=list)          # 원본 기준 [[s, e], ...] (켜진 무음 컷만)
+    manual_cuts: list = field(default_factory=list)   # 사용자가 직접 지운 구간, 원본 기준 [[s, e], ...]
+    custom_clip: dict = field(default_factory=dict)   # "직접 구간 지정"의 start/end/inserts/overlays
+    disabled_cuts: list = field(default_factory=list)  # 사용자가 끈 컷
+    subtitles_srt: str | None = None
+    highlights: list = field(default_factory=list)
+    subtitle_edits: dict = field(default_factory=dict)  # (예전 형식) {자막 번호: 수정 문구} → subtitles_edited로 옮김
+    subtitles_edited: list | None = None                # 수정한 전체 자막 [[s, e, text]] (원본 기준). None이면 SRT 그대로
+    subtitle_style: dict = field(default_factory=dict)  # core.style.SubtitleStyle
+    source_size: int = 0                                # 원본 파일 크기 (다른 위치·다른 PC에서 같은 원본인지 확인)
+    name: str = ""
+    moved_from: str | None = field(default=None, repr=False)   # 이번에 다른 위치에서 이어받았으면 예전 원본 경로 (저장 안 함)
+    relocated: int = field(default=0, repr=False)              # 그때 자동으로 고친 경로 수 (저장 안 함)
+
+    @property
+    def dir(self) -> Path:
+        return WORKSPACE / self.name
+
+    def save(self) -> Path:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        p = self.dir / "project.json"
+        skip = {"name", "moved_from", "relocated"}
+        data = {k: v for k, v in asdict(self).items() if k not in skip}
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return p
+
+    @classmethod
+    def for_video(cls, video: Path) -> "Project":
+        """같은 원본이면 기존 project.json을 이어서 쓴다.
+        경로가 달라도(폴더 이동·다른 PC) 파일 이름과 크기가 같으면 같은 원본으로 보고 이어받으며,
+        자막·끼워넣기·덮기·폰트 경로를 새 위치 기준으로 자동으로 고친다.
+        이름만 같은 다른 영상이면 기존 작업을 덮어쓰지 않도록 '이름 (2)' 폴더를 쓴다."""
+        video = Path(video)
+        size = video.stat().st_size if video.is_file() else 0
+        base = safe_name(video.stem)
+        for n in range(1, 100):
+            name = base if n == 1 else f"{base} ({n})"
+            p = WORKSPACE / name / "project.json"
+            if not p.exists():
+                return cls(source_video=str(video), name=name, subtitle_style=load_default_style(),
+                           source_size=size)
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            old = Path(data.get("source_video", ""))
+            same_path = old == video
+            same_file = old.name == video.name and data.get("source_size") in (size, 0, None)
+            if not (same_path or same_file):
+                continue
+            known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__ and k != "name"}
+            pj = cls(**known, name=name)
+            pj.subtitle_style = pj.subtitle_style or load_default_style()
+            pj.source_size = size
+            if not same_path:
+                pj.moved_from = str(old)
+                pj.source_video = str(video)
+                pj.relocated = pj.relocate(old.parent, video.parent)
+            return pj
+        raise RuntimeError("같은 이름의 프로젝트가 너무 많습니다.")
+
+    # ── 다른 파일 경로 (자막·끼워넣기·덮기·폰트) ──
+    def file_refs(self):
+        """[(설명, 경로, 경로 바꾸는 함수)]."""
+        refs = []
+        if self.subtitles_srt:
+            refs.append(("자막 SRT", self.subtitles_srt, lambda p: setattr(self, "subtitles_srt", p)))
+        if self.subtitle_style.get("font_file"):
+            refs.append(("자막 폰트", self.subtitle_style["font_file"],
+                         lambda p: self.subtitle_style.__setitem__("font_file", p)))
+        clips = [(h.get("title") or h.get("id", "후보"), h) for h in self.highlights] + [("직접 구간", self.custom_clip)]
+        for cname, clip in clips:
+            for key, label in (("inserts", "끼워넣기"), ("overlays", "화면 덮기")):
+                for item in clip.get(key) or []:
+                    refs.append((f"{cname} · {label}", item["file"],
+                                 lambda p, it=item: it.__setitem__("file", p)))
+        return refs
+
+    def missing_files(self) -> list[tuple[str, str]]:
+        """찾을 수 없는 파일 [(설명, 경로)] (같은 경로는 한 번만)."""
+        seen, out = set(), []
+        for label, path, _ in self.file_refs():
+            if path not in seen and not Path(path).is_file():
+                seen.add(path)
+                out.append((label, path))
+        return out
+
+    def replace_path(self, old: str, new: str) -> int:
+        n = 0
+        for _, path, setter in self.file_refs():
+            if path == old:
+                setter(str(new))
+                n += 1
+        return n
+
+    def relocate(self, old_base: Path, new_base: Path) -> int:
+        """없는 파일을 '예전 원본 폴더 기준 상대 위치' → '새 원본 폴더 기준'으로 찾아 고친다. 고친 경로 수."""
+        fixed = 0
+        for _, path in self.missing_files():
+            found = relocated_path(Path(path), Path(old_base), Path(new_base))
+            if found:
+                fixed += self.replace_path(path, str(found))
+        return fixed
+
+    def find_in_folder(self, folder: Path, max_files: int = 50_000) -> int:
+        """없는 파일을 folder 아래(하위 폴더 포함)에서 같은 파일 이름으로 찾아 고친다. 고친 경로 수."""
+        missing = {Path(p).name.lower(): p for _, p in self.missing_files()}
+        fixed = 0
+        for i, f in enumerate(Path(folder).rglob("*")):
+            if i >= max_files or not missing:
+                break
+            old = missing.pop(f.name.lower(), None) if f.is_file() else None
+            if old:
+                fixed += self.replace_path(old, str(f))
+        return fixed
+
+    def all_cuts(self) -> list[tuple]:
+        """실제로 적용할 컷 = 무음 컷 + 직접 지운 구간 (원본 기준, 병합)."""
+        from core.timeline import merge_cuts
+        return merge_cuts(tuple(c) for c in list(self.cuts) + list(self.manual_cuts))
+
+    def subtitles(self, srt_subs) -> list[tuple]:
+        """작업에 쓸 자막 [(s, e, text)] (원본 기준). srt_subs: SRT에서 읽은 Sub 목록."""
+        if self.subtitles_edited is not None:
+            return [tuple(x) for x in self.subtitles_edited]
+        return [(s.start, s.end, self.subtitle_edits.get(str(i), s.text)) for i, s in enumerate(srt_subs)]
+
+    def set_subtitles(self, subs):
+        """자막 전체를 바꾼다. 빈 문구·길이 0 이하는 버리고 시간순 정렬."""
+        clean = sorted(([round(float(s), 3), round(float(e), 3), str(t).strip()] for s, e, t in subs
+                        if str(t).strip() and float(e) > float(s)), key=lambda x: (x[0], x[1]))
+        self.subtitles_edited, self.subtitle_edits = clean, {}
+
+
+def relocated_path(path: Path, old_base: Path, new_base: Path) -> Path | None:
+    """예전에 old_base 기준으로 있던 파일을 new_base 기준 같은 상대 위치에서 찾는다. 없으면 같은 이름을 new_base에서."""
+    try:
+        rel = Path(os.path.relpath(path, old_base))      # 다른 드라이브면 ValueError
+        cand = (new_base / rel).resolve()
+        if cand.is_file():
+            return cand
+    except ValueError:
+        pass
+    cand = new_base / path.name
+    return cand if cand.is_file() else None
+
+
+def same_file(a, b) -> bool:
+    """경로가 같거나, 이름과 크기가 같으면 같은 파일로 본다 (다른 위치로 옮긴 경우)."""
+    a, b = Path(a), Path(b)
+    if a == b:
+        return True
+    try:
+        return a.name == b.name and a.stat().st_size == b.stat().st_size
+    except OSError:
+        return a.name == b.name and not a.exists()     # 예전 경로가 사라졌으면 이름만으로
+
+
+DEFAULT_STYLE_FILE = WORKSPACE / "subtitle_style.json"     # 모든 프로젝트에 쓰는 기본 자막 스타일
+
+
+def load_default_style() -> dict:
+    try:
+        return json.loads(DEFAULT_STYLE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_default_style(style: dict):
+    DEFAULT_STYLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DEFAULT_STYLE_FILE.write_text(json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")

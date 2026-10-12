@@ -1,0 +1,6 @@
+[server]
+# 처음 실행할 때 이메일을 묻지 않게 (브라우저는 run.bat이 연다)
+headless = true
+
+[browser]
+gatherUsageStats = false

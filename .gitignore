@@ -1,0 +1,10 @@
+workspace/
+.env
+__pycache__/
+.pytest_cache/
+*.pyc
+tests/_tmp/
+.claude/
+*.bak
+.streamlit/secrets.toml
+*.lnk

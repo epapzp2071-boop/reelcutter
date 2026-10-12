@@ -1,0 +1,838 @@
+"""ReelCutter 화면 (Streamlit). 처리 로직은 모두 core/에 있고, 여기서는 화면만 다룬다.
+실행: streamlit run app.py"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import plotly.graph_objects as go
+import streamlit as st
+from dotenv import load_dotenv
+
+from core import ffmpeg_utils, highlights, silence, waveform
+from core.export import ExportOptions, export_clip, preview_options, render_style_frame
+from core.ffmpeg_utils import FFmpegError
+from core.llm import PROVIDERS, LLMError, get_provider
+from core.project import Project, safe_name
+from core.project import load_default_style, same_file, save_default_style
+from core.style import SubtitleStyle, list_fonts, read_font_faces
+from core.subtitles import Sub, SubtitleError, fmt_time, read_srt
+from core.compose import Insert, Overlay, Plan, from_dicts, is_image
+from core.export import media_info_any
+from core.timeline import merge_cuts, segment_subs, total_cut
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
+
+st.set_page_config(page_title="ReelCutter", page_icon="✂️", layout="wide")
+S = st.session_state
+PAGES = ["① 무음 컷", "② 릴스 추천", "③ 편집·내보내기"]
+
+
+# ── 공통 도우미 ───────────────────────────────────────────────────
+
+def pick_file(kind: str) -> str | None:
+    """Windows 파일 선택 창. tkinter는 별도 프로세스에서 띄운다 (Streamlit 스레드와 충돌 방지)."""
+    types = {"video": [("영상", "*.mp4 *.mov *.mkv *.avi *.m4v *.webm"), ("모든 파일", "*.*")],
+             "srt": [("자막", "*.srt"), ("모든 파일", "*.*")],
+             "font": [("폰트", "*.ttf *.otf *.ttc"), ("모든 파일", "*.*")],
+             "media": [("영상·사진", "*.mp4 *.mov *.mkv *.avi *.m4v *.webm *.jpg *.jpeg *.png *.webp *.bmp"),
+                       ("모든 파일", "*.*")]}[kind]
+    code = ("import tkinter as tk, tkinter.filedialog as fd, sys, json;"
+            "r=tk.Tk(); r.withdraw(); r.attributes('-topmost', True);"
+            f"p=fd.askopenfilename(filetypes={types!r});"
+            "sys.stdout.buffer.write(p.encode('utf-8'))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True)
+    p = r.stdout.decode("utf-8").strip()
+    return p or None
+
+
+def fmt_dur(t: float) -> str:
+    m, s = divmod(t, 60)
+    return f"{int(m)}분 {s:04.1f}초" if m else f"{s:.1f}초"
+
+
+def short_time(t: float) -> str:
+    return fmt_time(t)[:-2] if t >= 3600 else fmt_time(t)[3:-2]
+
+
+def project() -> Project | None:
+    return S.get("project")
+
+
+def save():
+    if project():
+        project().save()
+
+
+def cut_key(c) -> list:
+    return [round(c[0], 3), round(c[1], 3)]
+
+
+def active_subs() -> list[tuple]:
+    """자막 편집이 반영된 (s, e, text) 목록 (원본 기준)."""
+    return project().subtitles(S.get("subs", [])) if project() else []
+
+
+def load_project():
+    """불러오기 버튼 콜백 (위젯이 그려지기 전에 실행되므로 입력칸 값을 바꿀 수 있다)."""
+    vp = Path(S.video_path.strip().strip('"'))
+    if not vp.is_file():
+        S.load_msg = ("error", "영상 파일을 찾을 수 없습니다.")
+        return
+    try:
+        with st.spinner("영상 정보와 음량 곡선을 계산하는 중… (처음 한 번만)"):
+            pj = Project.for_video(vp)
+            info = ffmpeg_utils.media_info(vp)
+            pj.duration = info["duration"]
+            curve = waveform.load_or_compute(vp, pj.dir)
+        srt_in = S.srt_path.strip().strip('"')
+        if srt_in:
+            sp = Path(srt_in)
+            if pj.subtitles_srt and not same_file(sp, pj.subtitles_srt):   # 다른 SRT → 이전 자막 편집은 버림
+                pj.subtitle_edits, pj.subtitles_edited = {}, None
+            pj.subtitles_srt = str(sp)
+        elif pj.subtitles_srt and Path(pj.subtitles_srt).is_file():   # 이전에 쓰던 자막 이어받기
+            S.srt_path = pj.subtitles_srt
+        fix_font_path(pj)
+        subs = load_srt_safe(pj)
+    except (FFmpegError, SubtitleError, OSError) as e:
+        S.load_msg = ("error", str(e))
+        return
+    for k in ("hl_error", "selected_hl", "preview", "last_export", "sty_loaded"):
+        S.pop(k, None)
+    S.project, S.info, S.curve, S.subs = pj, info, curve, subs
+    pj.save()
+    msg = f"불러옴: {vp.name} ({fmt_dur(info['duration'])}, 자막 {len(subs)}줄)"
+    if pj.moved_from:
+        msg += f"\n\n다른 위치의 작업을 이어받았습니다. 파일 경로 {pj.relocated}개를 새 위치로 고쳤습니다."
+    S.load_msg = ("ok", msg)
+
+
+def load_srt_safe(pj: Project) -> list:
+    """SRT가 있으면 읽고, 없으면 빈 목록 (편집해 둔 자막이 있으면 그걸로 작업 가능)."""
+    if pj.subtitles_srt and Path(pj.subtitles_srt).is_file():
+        return read_srt(Path(pj.subtitles_srt))
+    return []
+
+
+def fix_font_path(pj: Project):
+    """다른 PC에서 폰트 파일 경로가 없으면, 이 PC에 설치된 같은 이름의 폰트 파일로 바꾼다.
+    없으면 파일 지정을 지우고 이름으로 찾게 한다 (그 폰트가 없으면 기본 폰트로 그려짐)."""
+    st_ = pj.subtitle_style
+    ff = st_.get("font_file")
+    if not ff or Path(ff).is_file():
+        return
+    with st.spinner("이 PC의 폰트 목록을 읽는 중… (처음 한 번만)"):
+        fonts = list_fonts(ROOT / "workspace" / "fonts_cache.json", hangul_only=False)
+    match = next((f for f in fonts if f["name"] == st_.get("font_name")), None)
+    st_["font_file"] = match["file"] if match else None
+    if not match:
+        S.font_warning = f"이 PC에 '{st_.get('font_name')}' 폰트가 없어 기본 폰트로 표시됩니다. 같은 폰트를 설치하거나 다른 폰트를 고르세요."
+
+
+def pick_folder() -> str | None:
+    code = ("import tkinter as tk, tkinter.filedialog as fd, sys;"
+            "r=tk.Tk(); r.withdraw(); r.attributes('-topmost', True);"
+            "p=fd.askdirectory(); sys.stdout.buffer.write(p.encode('utf-8'))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True)
+    return r.stdout.decode("utf-8").strip() or None
+
+
+def relink_one(old: str, label: str):
+    kind = "srt" if label == "자막 SRT" else "font" if label == "자막 폰트" else "media"
+    p = pick_file(kind)
+    if p:
+        project().replace_path(old, str(Path(p)))
+        after_relink()
+
+
+def relink_folder():
+    p = pick_folder()
+    if p:
+        n = project().find_in_folder(Path(p))
+        S.relink_msg = f"{n}개 파일을 찾아 연결했습니다." if n else "그 폴더에서 같은 이름의 파일을 찾지 못했습니다."
+        after_relink()
+
+
+def after_relink():
+    pj = project()
+    pj.save()
+    S.subs = load_srt_safe(pj)
+    if pj.subtitles_srt and Path(pj.subtitles_srt).is_file():
+        S.srt_path = pj.subtitles_srt
+    S.pop("preview", None)
+
+
+def missing_files_panel():
+    """찾을 수 없는 파일(다른 PC·폴더 이동) 안내와 다시 연결."""
+    if S.get("font_warning"):
+        st.warning(S.pop("font_warning"))
+    missing = project().missing_files()
+    if not missing:
+        if S.get("relink_msg"):
+            st.success(S.pop("relink_msg"))
+        return
+    with st.container(border=True):
+        st.warning(f"찾을 수 없는 파일이 {len(missing)}개 있습니다. 다른 컴퓨터나 폴더로 옮겼다면 새 위치를 알려 주세요. "
+                   "그 전까지 해당 파일을 쓰는 릴스는 내보낼 수 없습니다.")
+        if S.get("relink_msg"):
+            st.info(S.pop("relink_msg"))
+        st.button("📁 폴더를 골라 한 번에 찾기 (하위 폴더 포함, 같은 파일 이름)", on_click=relink_folder)
+        for i, (label, path) in enumerate(missing):
+            c1, c2 = st.columns([5, 1], vertical_alignment="center")
+            c1.write(f"**{label}** — `{path}`")
+            c2.button("새 위치 지정…", key=f"relink_{i}", on_click=relink_one, args=(path, label), width="stretch")
+
+
+def show_ffmpeg_error(e: Exception):
+    st.error("ffmpeg 오류")
+    st.code(str(e), language=None)
+
+
+# ── 시작 점검 ─────────────────────────────────────────────────────
+
+try:
+    ffmpeg_utils.ffmpeg_exe()
+    ffmpeg_utils.ffprobe_exe()
+except FFmpegError as e:
+    st.error(str(e))
+    st.stop()
+
+
+# ── 사이드바: 파일 선택 ───────────────────────────────────────────
+
+with st.sidebar:
+    st.title("✂️ ReelCutter")
+    for key, kind, label in [("video_path", "video", "원본 영상"), ("srt_path", "srt", "자막 SRT (선택)")]:
+        S.setdefault(key, "")
+        if st.button(f"{label} 찾아보기…", key=f"pick_{key}", width="stretch"):
+            p = pick_file(kind)
+            if p:
+                S[key] = str(Path(p))
+        st.text_input(label + " 경로", key=key)
+
+    st.button("불러오기", type="primary", width="stretch", on_click=load_project)
+    if S.get("load_msg"):
+        kind, msg = S.load_msg
+        (st.success if kind == "ok" else st.error)(msg)
+
+    if project():
+        st.caption(f"작업 폴더: `{project().dir}`")
+        if st.button("작업 폴더 열기", width="stretch"):
+            os.startfile(project().dir)
+
+    st.divider()
+    S.setdefault("page", PAGES[0])
+    st.radio("단계", PAGES, key="page")
+
+if not project():
+    st.info("왼쪽에서 원본 영상(과 브루 SRT)을 고르고 **불러오기**를 누르세요.")
+    st.stop()
+
+pj: Project = project()
+curve = S.curve
+duration = pj.duration
+missing_files_panel()
+
+
+# ── ① 무음 컷 ─────────────────────────────────────────────────────
+
+def page_silence():
+    st.header("① 무음(\"마\") 컷")
+    sp = silence.SilenceParams(**pj.silence_params) if pj.silence_params else silence.SilenceParams()
+    c1, c2, c3, c4 = st.columns([1.2, 1, 1, 1])
+    relative = c1.toggle("말소리 기준", value=sp.relative,
+                         help="켜면 '평소 말소리보다 몇 dB 낮으면 무음'으로 판단합니다. 영상마다 다시 맞출 필요가 적습니다.")
+    thr = c2.slider("무음 기준 (dB)", -60.0, -10.0, float(sp.threshold_db), 1.0,
+                    help="이 값보다 조용하면 무음." + (" 상대값: 말소리 대비." if relative else " 절대값(dBFS)."))
+    min_sil = c3.slider("최소 무음 길이 (초)", 0.1, 3.0, float(sp.min_silence), 0.05)
+    pad = c4.slider("앞뒤 여유 (초)", 0.0, 0.5, float(sp.padding), 0.01)
+    sp = silence.SilenceParams(thr, relative, min_sil, pad)
+
+    t0 = time.perf_counter()
+    found = silence.detect_from_curve(curve, sp)
+    abs_thr = silence.absolute_threshold(curve, sp)
+    disabled = {tuple(c) for c in pj.disabled_cuts}
+    enabled = [c for c in found if tuple(cut_key(c)) not in disabled]
+    pj.silence_params = sp.to_dict()
+    pj.cuts = [cut_key(c) for c in enabled]
+    save()
+    elapsed = time.perf_counter() - t0
+
+    cut_sec = total_cut(enabled)
+    st.markdown(f"**총 {len(enabled)}개 컷**, {fmt_dur(duration)} → {fmt_dur(duration - cut_sec)} "
+                f"(**{(cut_sec / duration * 100 if duration else 0):.1f}% 단축**)  ·  "
+                f"기준 {abs_thr:.1f} dBFS (말소리 {waveform.speech_level(curve):.1f} dBFS)  ·  계산 {elapsed * 1000:.0f}ms")
+
+    # 파형 + 잘릴 구간(빨간 띠)
+    t, db = waveform.envelope(curve)
+    fig = go.Figure()
+    ymin = max(-80.0, float(db.min()) if len(db) else -80.0)
+    if enabled:
+        xs, ys = [], []
+        for a, b in enabled:
+            xs += [a, a, b, b, None]
+            ys += [ymin, 0, 0, ymin, None]
+        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="none", fillcolor="rgba(230,40,40,0.35)",
+                                 name="잘릴 구간", hoverinfo="skip"))
+    if pj.manual_cuts:
+        xs, ys = [], []
+        for a, b in pj.manual_cuts:
+            xs += [a, a, b, b, None]
+            ys += [ymin, 0, 0, ymin, None]
+        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="none", fillcolor="rgba(245,158,11,0.35)",
+                                 name="직접 삭제", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=t, y=db, mode="lines", line=dict(width=1, color="#3b82f6"), name="음량(dB)"))
+    fig.add_hline(y=abs_thr, line_dash="dash", line_color="#888", annotation_text="무음 기준")
+    fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="원본 시간(초)",
+                      yaxis=dict(range=[ymin, 0], title="dBFS"), legend=dict(orientation="h", y=1.1))
+    st.plotly_chart(fig, width="stretch")
+
+    st.caption("⚠️ 배경음악·소음이 깔린 영상에서는 데시벨 방식이 잘 맞지 않습니다. "
+               "\"어…\", \"음…\" 같은 군말은 소리가 있어서 잡지 못합니다. (Phase 6에서 목소리 감지·군말 컷 추가 예정)")
+
+    with st.expander(f"개별 컷 켜기/끄기 ({len(found)}개)"):
+        if found:
+            rows = [{"사용": tuple(cut_key(c)) not in disabled, "시작": short_time(c[0]),
+                     "끝": short_time(c[1]), "길이(초)": round(c[1] - c[0], 2)} for c in found]
+            edited = st.data_editor(rows, hide_index=True, width="stretch",
+                                    disabled=["시작", "끝", "길이(초)"], key=f"cut_table_{hash(tuple(found))}")
+            keys = {tuple(cut_key(c)) for c in found}
+            new_disabled = [cut_key(c) for c, r in zip(found, edited) if not r["사용"]]
+            cur_disabled = [list(d) for d in pj.disabled_cuts if tuple(d) in keys]
+            if sorted(new_disabled) != sorted(cur_disabled):
+                pj.disabled_cuts = [d for d in pj.disabled_cuts if tuple(d) not in keys] + new_disabled
+                save()
+                st.rerun()
+        else:
+            st.write("검출된 컷이 없습니다.")
+
+    with st.expander("ffmpeg silencedetect로 검증"):
+        st.caption("같은 기준(절대 dB, 최소 길이)으로 ffmpeg를 직접 돌려 패딩 전 무음 구간을 비교합니다.")
+        if st.button("검증 실행"):
+            try:
+                with st.spinner("ffmpeg 분석 중…"):
+                    ref = silence.detect_ffmpeg(Path(pj.source_video), round(abs_thr, 1), sp.min_silence, duration)
+                mine = silence.raw_silences(curve, abs_thr, sp.min_silence)
+                st.write(f"ffmpeg: {len(ref)}개 / 음량 곡선: {len(mine)}개")
+                diff = [(a, b) for a, b in zip(ref, mine) if abs(a[0] - b[0]) > 0.05 or abs(a[1] - b[1]) > 0.05]
+                st.write("시간 차이 0.05초 초과:", len(diff) if len(ref) == len(mine) else "개수가 다름")
+            except FFmpegError as e:
+                show_ffmpeg_error(e)
+
+
+# ── ② 릴스 추천 ───────────────────────────────────────────────────
+
+def render_cards():
+    hls = pj.highlights
+    if not hls:
+        return
+    st.subheader(f"후보 {len(hls)}개")
+    st.caption("⚠️ 자막에는 웃음·말투·표정 정보가 없으므로 추천은 참고용입니다. 최종 판단은 직접 확인하세요.")
+    cols = st.columns(2)
+    for i, h in enumerate(hls):
+        with cols[i % 2].container(border=True):
+            st.markdown(f"#### {h['title']}")
+            st.markdown(f"⏱ **{short_time(h['start'])} ~ {short_time(h['end'])}** ({h['end'] - h['start']:.1f}초)"
+                        f"  ·  ⭐ **{h['score']:.1f}**")
+            st.markdown(f"> {h['hook']}")
+            st.markdown(f"**흐름**: {h['story']}")
+            st.caption(f"추천 이유: {h['reason']}")
+            st.button("편집 열기 →", key=f"open_{h['id']}", on_click=open_editor, args=(h["id"],))
+
+
+def open_editor(hid):
+    S.selected_hl = hid
+    S.page = PAGES[2]
+    S.pop("preview", None)
+
+
+def apply_result(items):
+    pj.highlights = items
+    save()
+    S.pop("hl_error", None)
+    if not items:
+        st.warning("조건(길이·겹침)을 통과한 후보가 없습니다. 길이 범위를 넓혀 다시 시도해 보세요.")
+
+
+def page_highlights():
+    st.header("② 릴스 후보 추천")
+    subs = [Sub(*x) for x in active_subs()]
+    if not subs:
+        st.warning("자막(SRT)이 없습니다. 왼쪽에서 브루 SRT를 지정하고 다시 불러오세요.")
+        return
+
+    default = os.getenv("LLM_PROVIDER", "claude_cli")
+    S.setdefault("provider", default if default in PROVIDERS else "claude_cli")
+    c1, c2, c3 = st.columns([2, 1, 1])
+    c1.radio("AI 연결 방식", list(PROVIDERS), format_func=PROVIDERS.get, key="provider", horizontal=True)
+    min_len = c2.number_input("최소 길이(초)", 5, 180, 15)
+    max_len = c3.number_input("최대 길이(초)", 10, 300, 60)
+    if min_len >= max_len:
+        st.error("최소 길이가 최대 길이보다 작아야 합니다.")
+        return
+
+    if S.provider == "claude_cli":
+        p = get_provider("claude_cli", model=os.getenv("CLAUDE_MODEL") or None)
+        if p.available():
+            st.success(f"claude 설치됨 · `{p.exe_display()}`")
+            if p.cmd_warning():
+                st.warning(p.cmd_warning())
+        else:
+            st.error("claude 미설치 — 공식 설치 프로그램으로 설치하고 터미널에서 `claude`를 실행해 구독 계정으로 "
+                     "로그인하세요. 지금은 복사·붙여넣기 방식을 쓸 수 있습니다.")
+        if st.button("추천 받기", type="primary", disabled=not p.available()):
+            bar = st.progress(0.0, "Claude Code에 요청 중… (첫 호출은 수십 초 걸릴 수 있습니다)")
+            try:
+                items = highlights.recommend(
+                    p, subs, duration, min_len, max_len,
+                    progress=lambda n, m: bar.progress((n - 1) / m, f"요청 중… ({n}/{m} 조각)"))
+                bar.empty()
+                apply_result(items)
+            except LLMError as e:
+                bar.empty()
+                S.hl_error = str(e)
+        if S.get("hl_error"):
+            st.error("AI 호출에 실패했습니다.")
+            st.code(S.hl_error[-1500:], language=None)
+            st.button("복사·붙여넣기로 계속하기", on_click=lambda: S.update(provider="manual", hl_error=None))
+    else:
+        prompts = highlights.manual_prompts(subs, min_len, max_len)
+        st.markdown("**①** 아래 프롬프트를 복사(상자 오른쪽 위 아이콘) → **②** [claude.ai 열기](https://claude.ai/new) 에 "
+                    "붙여넣고 전송 → **③** 받은 답을 그대로 아래 칸에 붙여넣기 → **④** 불러오기")
+        pasted = []
+        for i, text in enumerate(prompts, 1):
+            label = f"프롬프트 {i}/{len(prompts)} ({len(text):,}자)"
+            with st.expander(label, expanded=len(prompts) == 1 and len(text) < 20_000):
+                st.code(text, language=None, wrap_lines=True)
+            pasted.append(st.text_area(f"답 붙여넣기 {i}/{len(prompts)}", height=160, key=f"paste_{i}_{len(prompts)}"))
+        if st.button("불러오기", type="primary"):
+            if not all(x.strip() for x in pasted):
+                st.error("모든 칸에 답을 붙여넣어 주세요.")
+            else:
+                try:
+                    apply_result(highlights.from_manual(pasted, subs, duration, min_len, max_len))
+                except LLMError as e:
+                    st.error(str(e))
+    render_cards()
+
+
+# ── ③ 편집·내보내기 ───────────────────────────────────────────────
+
+STYLE_KEYS = [f.name for f in __import__("dataclasses").fields(SubtitleStyle)]
+
+
+@st.cache_data(show_spinner=False)
+def cached_fonts(hangul_only: bool):
+    return list_fonts(ROOT / "workspace" / "fonts_cache.json", hangul_only)
+
+
+def set_style_state(style: dict):
+    """스타일 위젯 값(sty_*)을 style로 맞춘다. 위젯이 그려지기 전(콜백·첫 로드)에만 부른다."""
+    s, d = SubtitleStyle.from_dict(style), SubtitleStyle()
+    for k in STYLE_KEYS:
+        v = getattr(s, k)
+        S[f"sty_{k}"] = float(v) if isinstance(getattr(d, k), float) else v   # 슬라이더 형식(실수/정수) 맞춤
+    S.sty_loaded = True
+
+
+def pick_font_file():
+    p = pick_file("font")
+    if not p:
+        return
+    faces = read_font_faces(Path(p))
+    if not faces:
+        S.style_msg = ("error", "폰트 파일을 읽지 못했습니다.")
+        return
+    S.setdefault("custom_fonts", {})[faces[0]["name"]] = {"label": faces[0]["label"] + " · 파일", "file": p}
+    S.sty_font_name, S.sty_font_file = faces[0]["name"], p
+    S.style_msg = ("ok", f"폰트 파일을 불러왔습니다: {faces[0]['label']}")
+
+
+def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
+    """자막 스타일 설정 + 한 장면 미리보기. 바뀔 때마다 project.json에 저장."""
+    if not S.get("sty_loaded"):
+        set_style_state(pj.subtitle_style)
+    st.subheader("자막 스타일")
+    left, right = st.columns([2, 1])
+    with left:
+        a, b = st.columns(2)
+        hangul_only = a.toggle("한글 폰트만", True)
+        with st.spinner("설치된 폰트를 읽는 중… (처음 한 번만, 수십 초)"):
+            fonts = cached_fonts(hangul_only)
+        fmap = {f["name"]: f for f in fonts} | S.get("custom_fonts", {})
+        if S.sty_font_name not in fmap:                       # 목록에 없는 현재 폰트(기본값·파일 지정)도 고를 수 있게
+            fmap[S.sty_font_name] = {"label": S.sty_font_name, "file": S.sty_font_file}
+        a.selectbox("폰트", list(fmap), format_func=lambda n: fmap[n]["label"], key="sty_font_name")
+        S.sty_font_file = fmap[S.sty_font_name].get("file")
+        a.button("폰트 파일 직접 선택…", on_click=pick_font_file)
+        a.slider("글자 크기 (px)", 30, 160, key="sty_size", help="세로 1920px 화면 기준")
+        a.checkbox("굵게", key="sty_bold")
+        c1, c2 = a.columns(2)
+        c1.color_picker("글자색", key="sty_color")
+        c2.color_picker("테두리색", key="sty_outline_color", disabled=S.sty_box)
+        a.slider("테두리 두께", 0.0, 15.0, step=0.5, key="sty_outline", disabled=S.sty_box)
+        a.slider("그림자", 0.0, 10.0, step=0.5, key="sty_shadow", disabled=S.sty_box)
+
+        b.checkbox("배경 박스", key="sty_box", help="글자 뒤에 반투명 상자를 깝니다 (테두리 대신)")
+        d1, d2 = b.columns(2)
+        d1.color_picker("박스 색", key="sty_box_color", disabled=not S.sty_box)
+        d2.slider("박스 불투명도", 0.0, 1.0, step=0.05, key="sty_box_opacity", disabled=not S.sty_box)
+        b.slider("세로 위치 (화면 아래에서 %)", 0.0, 85.0, step=1.0, key="sty_position",
+                 help="릴스 하단 버튼·설명에 가리지 않으려면 15~25%를 권장합니다. 50 근처면 화면 가운데.")
+        b.slider("좌우 여백 (%)", 0.0, 25.0, step=1.0, key="sty_margin_x")
+        b.slider("한 줄 최대 글자 수", 6, 30, key="sty_max_chars")
+        b.slider("최대 줄 수", 1, 3, key="sty_max_lines")
+        e1, e2, e3 = st.columns(3)
+        e1.button("기본값으로 저장", width="stretch", help="새 프로젝트에도 이 스타일을 씁니다",
+                  on_click=lambda: (save_default_style(current_style().to_dict()),
+                                    S.update(style_msg=("ok", "기본 스타일로 저장했습니다."))))
+        e2.button("기본값 불러오기", width="stretch", on_click=lambda: set_style_state(load_default_style()))
+        e3.button("처음 설정으로", width="stretch", on_click=lambda: set_style_state({}))
+        if S.get("style_msg"):
+            kind, msg = S.pop("style_msg")
+            (st.success if kind == "ok" else st.error)(msg)
+
+    style = current_style()
+    if style.to_dict() != pj.subtitle_style:
+        pj.subtitle_style = style.to_dict()
+        save()
+
+    with right:
+        first = in_seg[0] if in_seg else None
+        sample = st.text_input("미리보기 문구", first[2] if first else "자막 미리보기 문구입니다",
+                               key=f"sty_sample_{seg_s}_{seg_e}", help="`|` 줄바꿈")
+        t = (first[0] + first[1]) / 2 if first else seg_s + 0.5
+        o = ExportOptions(aspect=aspect, fill=fill, style=style)
+        key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict()],
+                                     ensure_ascii=False).encode()).hexdigest()[:12]
+        png = pj.dir / "style_preview" / f"{key}.png"
+        if not png.exists():
+            try:
+                render_style_frame(Path(pj.source_video), t, sample, png, o)
+            except FFmpegError as e:
+                show_ffmpeg_error(e)
+        if png.exists():
+            st.image(str(png), caption="스타일 미리보기 (한 장면)", width=260)
+    return style
+
+
+def current_style() -> SubtitleStyle:
+    return SubtitleStyle.from_dict({k: S.get(f"sty_{k}") for k in STYLE_KEYS if f"sty_{k}" in S})
+
+
+def revert_range(seg_s, seg_e):
+    """구간과 겹치는 자막을 원본 SRT로 되돌린다."""
+    keep = [x for x in active_subs() if not (x[1] > seg_s and x[0] < seg_e)]
+    orig = [(s.start, s.end, s.text) for s in S.get("subs", []) if s.end > seg_s and s.start < seg_e]
+    pj.set_subtitles(keep + orig)
+    save()
+    S.sub_ver = S.get("sub_ver", 0) + 1
+
+
+def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
+    """구간 자막 표 편집: 시간·문구 수정, 줄 추가(표 아래 +)·삭제(문구 비우기 또는 행 삭제)."""
+    allsubs = active_subs()
+    idx = [i for i, x in enumerate(allsubs) if x[1] > seg_s and x[0] < seg_e]
+    with st.expander(f"자막 편집 ({len(idx)}줄)", expanded=False):
+        st.caption("시간은 **원본 영상 기준 초**입니다. `|` = 그 자리에서 줄바꿈, `||` = 그 자리에서 다음 화면으로 나누기. "
+                   "문구를 비우거나 행을 지우면 삭제, 표 아래 **+** 로 줄 추가.")
+        rows = [{"시작": allsubs[i][0], "끝": allsubs[i][1],
+                 "릴스에서": f"{plan.out_of_orig(allsubs[i][0]):.2f}초",
+                 "자막": allsubs[i][2]} for i in idx]
+        edited = st.data_editor(
+            rows, hide_index=True, width="stretch", num_rows="dynamic",
+            key=f"sub_editor_{sel}_{seg_s}_{seg_e}_{S.get('sub_ver', 0)}",
+            disabled=["릴스에서"],
+            column_config={
+                "시작": st.column_config.NumberColumn(format="%.2f", step=0.05, min_value=0.0, width="small"),
+                "끝": st.column_config.NumberColumn(format="%.2f", step=0.05, min_value=0.0, width="small"),
+                "릴스에서": st.column_config.TextColumn(width="small"),
+                "자막": st.column_config.TextColumn(width="large"),
+            })
+        new = [(r.get("시작"), r.get("끝"), (r.get("자막") or "").strip()) for r in edited]
+        old = [(r["시작"], r["끝"], r["자막"]) for r in rows]
+        if new != old:
+            incomplete = [r for r in new if r[2] and (r[0] is None or r[1] is None)]
+            bad = [r for r in new if r[2] and r[0] is not None and r[1] is not None and r[1] <= r[0]]
+            if incomplete:
+                st.warning("새 줄의 시작·끝 시간을 입력하세요.")
+            elif bad:
+                st.warning("끝 시간이 시작보다 뒤여야 합니다.")
+            else:
+                others = [x for i, x in enumerate(allsubs) if i not in set(idx)]
+                pj.set_subtitles(others + [r for r in new if r[2]])
+                save()
+                S.sub_ver = S.get("sub_ver", 0) + 1
+                S.pop("preview", None)
+                st.rerun()
+        st.button("이 구간 자막을 원본 SRT로 되돌리기", on_click=revert_range, args=(seg_s, seg_e))
+
+
+@st.cache_data(show_spinner=False)
+def _media_info(path: str, mtime: float):
+    return media_info_any(path)
+
+
+def media_info_safe(path: str):
+    try:
+        return _media_info(path, Path(path).stat().st_mtime)
+    except (OSError, FFmpegError):
+        return None
+
+
+def pick_media(key: str):
+    p = pick_file("media")
+    if p:
+        S[key] = str(Path(p))
+
+
+def timeline_figure(plan: Plan, overlays) -> go.Figure:
+    """릴스 구성: 본편 조각(회색)·끼워넣기(초록)·화면 덮기(주황)."""
+    fig = go.Figure()
+    rows = {"main": "영상", "ov": "화면 덮기"}
+    for p in plan.pieces:
+        ins = p.kind == "insert"
+        name = Path(plan.inserts[p.index].file).name if ins else "본편"
+        fig.add_trace(go.Bar(y=[rows["main"]], x=[p.length], base=[p.out_start], orientation="h",
+                             marker_color="#22a06b" if ins else "#9aa4b2", text=name if ins else "",
+                             textposition="inside", insidetextanchor="middle", showlegend=False,
+                             hovertemplate=f"{name}<br>%{{base:.1f}}초 ~ %{{x:.1f}}초 길이<extra></extra>"))
+    for ov in overlays:
+        for s, e, _ in plan.overlay_segments(ov):
+            fig.add_trace(go.Bar(y=[rows["ov"]], x=[e - s], base=[s], orientation="h", marker_color="#f59e0b",
+                                 text=Path(ov.file).name, textposition="inside", showlegend=False,
+                                 hovertemplate=f"{Path(ov.file).name}<br>%{{base:.1f}}초부터 %{{x:.1f}}초<extra></extra>"))
+    fig.update_layout(height=150, barmode="overlay", margin=dict(l=10, r=10, t=10, b=30),
+                      xaxis=dict(title="릴스 시간(초)", range=[0, max(plan.length, 1)]),
+                      yaxis=dict(categoryorder="array", categoryarray=[rows["ov"], rows["main"]]))
+    return fig
+
+
+def media_panel(clip: dict, seg_s: float, seg_e: float):
+    """구간 직접 삭제 / 끼워넣기 / 화면 덮기. 입력은 릴스 시간, 저장은 원본 시간."""
+    st.subheader("영상 편집")
+    cuts = pj.all_cuts()
+    inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
+    plan = Plan(seg_s, seg_e, cuts, inserts)
+
+    def inside(cs):
+        return sum(min(b, seg_e) - max(a, seg_s) for a, b in merge_cuts(tuple(c) for c in cs)
+                   if b > seg_s and a < seg_e)
+    sil, allc = inside(pj.cuts), inside(cuts)
+    st.markdown(f"원본 구간 {seg_e - seg_s:.1f}초 − 무음 컷 {sil:.1f}초 − 직접 삭제 {allc - sil:.1f}초 "
+                f"+ 끼워넣기 {sum(x.length for x in inserts):.1f}초 = **최종 {plan.length:.1f}초**")
+    st.plotly_chart(timeline_figure(plan, overlays), width="stretch", config={"displayModeBar": False})
+    st.caption("아래에 입력하는 시간은 모두 **릴스 시간**(미리보기 영상에서 보이는 시간)입니다.")
+
+    def changed():
+        save()
+        S.pop("preview", None)
+        st.rerun()
+
+    k = f"{seg_s}_{seg_e}"
+    t1, t2, t3 = st.tabs(["✂️ 구간 삭제", "➕ 끼워넣기", "🎞️ 화면 덮기 (B롤)"])
+    with t1:
+        c1, c2, c3 = st.columns([1, 1, 1], vertical_alignment="bottom")
+        a = c1.number_input("삭제 시작 (릴스 초)", 0.0, plan.length, 0.0, 0.1, format="%.2f", key=f"mc_a_{k}")
+        b = c2.number_input("삭제 끝 (릴스 초)", 0.0, plan.length, min(1.0, plan.length), 0.1, format="%.2f",
+                            key=f"mc_b_{k}")
+        if c3.button("이 구간 삭제", type="primary", width="stretch"):
+            oa, ob = plan.orig_of_out(min(a, b)), plan.orig_of_out(max(a, b))
+            if ob - oa < 0.05:
+                st.warning("지울 본편 구간이 없습니다. 끼워넣은 영상은 '끼워넣기' 탭에서 지우세요.")
+            else:
+                pj.manual_cuts.append([round(oa, 3), round(ob, 3)])
+                changed()
+        mine = [(i, c) for i, c in enumerate(pj.manual_cuts) if c[1] > seg_s and c[0] < seg_e]
+        if mine:
+            st.caption("직접 삭제한 구간 (원본 기준으로 저장되어 같은 부분을 쓰는 다른 릴스에도 적용됩니다)")
+        for i, (oa, ob) in mine:
+            r1, r2 = st.columns([4, 1], vertical_alignment="center")
+            r1.write(f"원본 {short_time(oa)} ~ {short_time(ob)} ({ob - oa:.2f}초)")
+            if r2.button("되살리기", key=f"mc_del_{i}_{oa}"):
+                pj.manual_cuts.pop(i)
+                changed()
+
+    with t2:
+        f1, f2 = st.columns([1, 4], vertical_alignment="bottom")
+        f1.button("파일 선택…", key="ins_pick", on_click=pick_media, args=("ins_file",), width="stretch")
+        f2.text_input("넣을 영상·사진 경로", key="ins_file")
+        path = S.get("ins_file", "").strip().strip('"')
+        info = media_info_safe(path) if path else None
+        if path and not info:
+            st.error("파일을 읽을 수 없습니다.")
+        if info:
+            img = is_image(path)
+            c1, c2, c3, c4 = st.columns(4)
+            pos = c1.number_input("넣을 위치 (릴스 초)", 0.0, plan.length, 0.0, 0.1, format="%.2f", key=f"ins_pos_{k}",
+                                  help="0 = 맨 앞, 최종 길이 = 맨 뒤")
+            if img:
+                src_in = 0.0
+                length = c2.number_input("보여줄 길이 (초)", 0.1, 60.0, 3.0, 0.1, key="ins_len_img")
+                audio = False
+                c3.caption("사진은 소리 없이 들어갑니다.")
+            else:
+                dur = max(0.1, info["duration"])
+                src_in = c2.number_input(f"파일에서 시작 (초, 전체 {dur:.1f}초)", 0.0, max(0.0, dur - 0.1), 0.0, 0.1,
+                                         key="ins_in")
+                length = c3.number_input("길이 (초)", 0.1, max(0.1, dur - src_in), min(5.0, max(0.1, dur - src_in)),
+                                         0.1, key="ins_len")
+                audio = c4.checkbox("넣은 영상 소리 켜기", info["has_audio"], disabled=not info["has_audio"])
+            if st.button("끼워넣기 추가", type="primary"):
+                clip.setdefault("inserts", []).append(
+                    Insert(path, round(plan.orig_of_out(pos), 3), round(length, 3), round(src_in, 3), audio).to_dict())
+                changed()
+        for p in plan.pieces:
+            if p.kind != "insert":
+                continue
+            x = inserts[p.index]
+            r1, r2 = st.columns([4, 1], vertical_alignment="center")
+            r1.write(f"🟩 **{Path(x.file).name}** — 릴스 {p.out_start:.2f}초부터 {x.length:.2f}초"
+                     + ("" if is_image(x.file) else f" (파일 {x.src_in:.1f}초부터, 소리 {'켬' if x.audio else '끔'})"))
+            if r2.button("삭제", key=f"ins_del_{p.index}_{x.at}"):
+                clip["inserts"].pop(p.index)
+                changed()
+
+    with t3:
+        st.caption("말소리(원본 소리)와 자막은 그대로 두고 화면만 바꿉니다. 화면을 꽉 채우도록 잘라 맞춥니다.")
+        f1, f2 = st.columns([1, 4], vertical_alignment="bottom")
+        f1.button("파일 선택…", key="ov_pick", on_click=pick_media, args=("ov_file",), width="stretch")
+        f2.text_input("덮을 영상·사진 경로", key="ov_file")
+        path = S.get("ov_file", "").strip().strip('"')
+        info = media_info_safe(path) if path else None
+        if path and not info:
+            st.error("파일을 읽을 수 없습니다.")
+        if info:
+            img = is_image(path)
+            c1, c2, c3 = st.columns(3)
+            s = c1.number_input("덮기 시작 (릴스 초)", 0.0, plan.length, 0.0, 0.1, format="%.2f", key=f"ov_s_{k}")
+            max_len = 600.0 if img else max(0.1, info["duration"])
+            length = c2.number_input("덮을 길이 (초)", 0.1, max_len, min(3.0, max_len), 0.1, key="ov_len")
+            src_in = 0.0 if img else c3.number_input(f"파일에서 시작 (초, 전체 {info['duration']:.1f}초)", 0.0,
+                                                      max(0.0, info["duration"] - 0.1), 0.0, 0.1, key="ov_in")
+            if not img and src_in + length > info["duration"] + 0.05:
+                st.caption("⚠️ 파일보다 길게 덮으면 파일이 끝난 뒤에는 본편 화면이 보입니다.")
+            if st.button("화면 덮기 추가", type="primary"):
+                oa, ob = plan.orig_of_out(s), plan.orig_of_out(min(plan.length, s + length))
+                if ob - oa < 0.05:
+                    st.warning("덮을 본편 구간이 없습니다 (끼워넣은 영상 위에는 덮지 않습니다).")
+                else:
+                    clip.setdefault("overlays", []).append(Overlay(path, round(oa, 3), round(ob, 3),
+                                                                   round(src_in, 3)).to_dict())
+                    changed()
+        for i, ov in enumerate(overlays):
+            segs = plan.overlay_segments(ov)
+            where = ", ".join(f"{a:.2f}~{b:.2f}초" for a, b, _ in segs) or "(현재 구간 밖)"
+            r1, r2 = st.columns([4, 1], vertical_alignment="center")
+            r1.write(f"🟧 **{Path(ov.file).name}** — 릴스 {where}")
+            if r2.button("삭제", key=f"ov_del_{i}_{ov.start}"):
+                clip["overlays"].pop(i)
+                changed()
+
+
+def page_edit():
+    st.header("③ 편집 · 내보내기")
+    hls = pj.highlights
+    options = [h["id"] for h in hls] + ["__custom__"]
+    names = {h["id"]: f"{h['title']} ({short_time(h['start'])}~{short_time(h['end'])})" for h in hls}
+    names["__custom__"] = "직접 구간 지정"
+    if S.get("selected_hl") not in options:
+        S.selected_hl = options[0]
+    sel = st.selectbox("구간", options, format_func=names.get, key="selected_hl",
+                       on_change=lambda: S.pop("preview", None))
+    h = next((x for x in hls if x["id"] == sel), None)
+
+    if h:
+        base_s, base_e = h["start"], h["end"]
+    else:
+        base_s, base_e = pj.custom_clip.get("start", 0.0), pj.custom_clip.get("end", min(30.0, duration))
+    c1, c2 = st.columns(2)
+    seg_s = c1.number_input("시작(초, 원본 기준)", 0.0, duration, float(base_s), 0.1, format="%.1f", key=f"s_{sel}")
+    seg_e = c2.number_input("끝(초, 원본 기준)", 0.0, duration, float(base_e), 0.1, format="%.1f", key=f"e_{sel}")
+    if seg_e <= seg_s:
+        st.error("끝이 시작보다 뒤여야 합니다.")
+        return
+    if h and (seg_s, seg_e) != (h["start"], h["end"]):
+        if st.button("이 시간으로 후보 저장"):
+            h["start"], h["end"] = round(seg_s, 3), round(seg_e, 3)
+            save()
+
+    clip = h if h else pj.custom_clip
+    if not h and (clip.get("start"), clip.get("end")) != (seg_s, seg_e):
+        clip["start"], clip["end"] = round(seg_s, 3), round(seg_e, 3)
+        save()
+    media_panel(clip, seg_s, seg_e)
+    cuts = pj.all_cuts()
+    inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
+    plan = Plan(seg_s, seg_e, cuts, inserts)
+
+    # 영상 옵션
+    st.subheader("영상 옵션")
+    o1, o2, o3, o4 = st.columns(4)
+    aspect = o1.radio("비율", ["9:16", "original"], format_func={"9:16": "9:16 (릴스)", "original": "원본 비율"}.get)
+    fill = o2.radio("9:16 채우기", ["crop", "blur"], format_func={"crop": "가운데 크롭", "blur": "위아래 흐림 배경"}.get,
+                    disabled=aspect != "9:16")
+    fps_keep = o3.radio("fps", ["30", "원본 유지"]) == "원본 유지"
+    burn = o4.checkbox("자막 입히기", True)
+
+    subs_t = active_subs()
+    in_seg = [x for x in subs_t if x[1] > seg_s and x[0] < seg_e]
+    style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
+    opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style)
+    subtitle_editor(sel, seg_s, seg_e, plan)
+    subs_t = active_subs()
+    extra = dict(inserts=inserts, overlays=overlays)
+
+    # 미리보기
+    st.subheader("미리보기")
+    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(),
+                          clip.get("inserts"), clip.get("overlays")], ensure_ascii=False)
+    pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
+    prev_path = pj.dir / "preview" / f"{pkey}.mp4"
+    if st.button("미리보기 만들기 (저해상도)"):
+        if not prev_path.exists():
+            bar = st.progress(0.0, "미리보기 만드는 중…")
+            try:
+                export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, prev_path,
+                            preview_options(opts), progress=lambda x: bar.progress(x, "미리보기 만드는 중…"), **extra)
+            except FFmpegError as e:
+                show_ffmpeg_error(e)
+            bar.empty()
+        S.preview = str(prev_path)
+    if S.get("preview") == str(prev_path) and prev_path.exists():
+        v1, v2 = st.columns([1, 2])
+        v1.video(str(prev_path))
+        events = plan.map_events(segment_subs(subs_t, seg_s, seg_e, cuts))
+        if events:
+            with v2.expander("릴스 시간 기준 자막", expanded=True):
+                st.dataframe([{"시작": f"{a:.2f}", "끝": f"{b:.2f}", "자막": t} for a, b, t in events],
+                             hide_index=True, width="stretch")
+
+    # 내보내기
+    st.subheader("내보내기")
+    title = safe_name((h["title"] if h else "구간") + f"_{seg_s:.0f}-{seg_e:.0f}")
+    out = pj.dir / "exports" / f"{title}.mp4"
+    st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)")
+    st.checkbox("캡컷 프로젝트도 만들기 (Phase 6 예정)", False, disabled=True)
+    if st.button("mp4 + SRT 내보내기", type="primary"):
+        bar = st.progress(0.0, "내보내는 중…")
+        try:
+            res = export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, out, opts,
+                              progress=lambda x: bar.progress(x, f"내보내는 중… {x * 100:.0f}%"), **extra)
+            bar.empty()
+            st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초)")
+            S.last_export = str(res["mp4"])
+        except FFmpegError as e:
+            bar.empty()
+            show_ffmpeg_error(e)
+    if S.get("last_export") and Path(S.last_export).exists():
+        if st.button("내보낸 폴더 열기"):
+            os.startfile(Path(S.last_export).parent)
+
+
+{PAGES[0]: page_silence, PAGES[1]: page_highlights, PAGES[2]: page_edit}[S.page]()

@@ -1,0 +1,249 @@
+"""구간 자르기 + 무음·직접 컷 + 끼워넣기 + 화면 덮기 + 9:16 + 자막. 한 번의 ffmpeg 재인코딩으로 끝낸다 (-c copy 금지).
+자막은 스타일을 담은 ASS 파일을 작업 폴더에 영문 이름으로 만들어 상대 경로로 넘긴다 (Windows 경로 이스케이프 회피)."""
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from core import ffmpeg_utils
+from core.compose import Insert, Overlay, Plan, is_image
+from core.style import SubtitleStyle, build_ass, play_res
+from core.subtitles import split_for_reels, write_srt
+from core.timeline import segment_subs
+
+SUB_FILE = "clip.ass"
+FONT_DIR = "fonts"
+AUDIO_FMT = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+
+
+@dataclass
+class ExportOptions:
+    aspect: str = "9:16"           # "9:16" | "original"
+    fill: str = "crop"             # 9:16일 때 "crop"(가운데 크롭) | "blur"(위아래 흐림 배경)
+    width: int = 1080
+    height: int = 1920
+    fps: float | None = 30         # None이면 원본 fps 유지
+    burn_subs: bool = True
+    style: SubtitleStyle = field(default_factory=SubtitleStyle)
+    crf: int = 20
+    preset: str = "medium"
+
+
+def preview_options(base: ExportOptions | None = None) -> ExportOptions:
+    """편집 화면용 저해상도 프록시."""
+    return replace(base or ExportOptions(), width=540, height=960, fps=30, crf=30, preset="ultrafast")
+
+
+def output_size(o: ExportOptions, src_w: int | None, src_h: int | None):
+    if o.aspect == "9:16" or not (src_w and src_h):
+        return o.width, o.height
+    h = min(o.height, src_h) // 2 * 2
+    return round(src_w * h / src_h / 2) * 2, h
+
+
+def clip_subs(subs, plan: Plan, o: ExportOptions):
+    """구간 자막: 구간 기준 이동 + 컷 적용 + 릴스용 줄나눔 + 끼워넣기만큼 밀기. subs: [(s, e, text)] 원본 기준."""
+    main = split_for_reels(segment_subs(subs, plan.seg_s, plan.seg_e, plan.cuts),
+                           o.style.max_chars, o.style.max_lines)
+    return plan.map_events([s.as_tuple() for s in main])
+
+
+def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main: bool) -> list[str]:
+    """화면 맞추기. 9:16은 크롭/흐림 배경, 원본 비율은 본편=그대로, 추가 영상=가운데 맞춤 + 검은 여백."""
+    if o.aspect == "9:16" and o.fill == "blur":
+        return [f"{src}split[{tag}bg][{tag}fg]",
+                f"[{tag}bg]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:2[{tag}bgb]",
+                f"[{tag}fg]scale={W}:{H}:force_original_aspect_ratio=decrease[{tag}fgs]",
+                f"[{tag}bgb][{tag}fgs]overlay=(W-w)/2:(H-h)/2,setsar=1{dst}"]
+    if o.aspect == "9:16":
+        return [f"{src}crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale={W}:{H},setsar=1{dst}"]
+    if main:
+        return [f"{src}scale={W}:{H},setsar=1{dst}"]
+    return [f"{src}scale={W}:{H}:force_original_aspect_ratio=decrease,"
+            f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1{dst}"]
+
+
+def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], overlays: list[Overlay],
+                subs_file: str | None, fonts_dir: str | None):
+    """filter_complex 문자열과 입력 목록. 입력 0 = 원본(-ss seg_s), 그다음 끼워넣기들, 그다음 덮기들.
+    반환: (inputs: [[ffmpeg 입력 인자...]], graph: str)"""
+    W, H = output_size(o, info.get("width"), info.get("height"))
+    fps = o.fps or round(info.get("fps") or 30, 3)
+    norm = f"fps={fps:g},format=yuv420p"
+    inputs, parts = [], []
+    mains = [p for p in plan.pieces if p.kind == "main"]
+
+    # 본편: 화면 맞춤 → 조각 수만큼 나눠서 trim
+    n = len(mains)
+    if n:
+        parts += _layout("[0:v]", "[m_lay]", o, W, H, "m", main=True)
+        parts.append(f"[m_lay]{norm},split={n}" + "".join(f"[mv{j}]" for j in range(n)) if n > 1
+                     else f"[m_lay]{norm}[mv0]")
+        if info.get("has_audio"):
+            parts.append(f"[0:a]{AUDIO_FMT},asplit={n}" + "".join(f"[ma{j}]" for j in range(n)) if n > 1
+                         else f"[0:a]{AUDIO_FMT}[ma0]")
+
+    seq, j = [], 0
+    for k, p in enumerate(plan.pieces):
+        if p.kind == "main":
+            a, b = p.a - plan.seg_s, p.b - plan.seg_s
+            parts.append(f"[mv{j}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[pv{k}]")
+            if info.get("has_audio"):
+                parts.append(f"[ma{j}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[pa{k}]")
+            else:
+                parts.append(f"anullsrc=r=48000:cl=stereo,atrim=end={p.length:.3f}[pa{k}]")
+            j += 1
+        else:
+            ins: Insert = plan.inserts[p.index]
+            ii = len(inputs) + 1
+            if is_image(ins.file):
+                inputs.append(["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{ins.length:.3f}", "-i", ins.file])
+            else:
+                inputs.append(["-ss", f"{ins.src_in:.3f}", "-t", f"{ins.length:.3f}", "-i", ins.file])
+            parts.append(f"[{ii}:v]setpts=PTS-STARTPTS[iv{k}]")
+            parts += _layout(f"[iv{k}]", f"[il{k}]", o, W, H, f"i{k}", main=False)
+            # 길이를 정확히 맞춘다 (짧으면 마지막 화면 유지)
+            parts.append(f"[il{k}]{norm},tpad=stop_mode=clone:stop_duration={ins.length:.3f},"
+                         f"trim=end={ins.length:.3f},setpts=PTS-STARTPTS[pv{k}]")
+            if ins.audio and ins_info[p.index].get("has_audio"):
+                parts.append(f"[{ii}:a]{AUDIO_FMT},asetpts=PTS-STARTPTS,apad,atrim=end={ins.length:.3f}[pa{k}]")
+            else:
+                parts.append(f"anullsrc=r=48000:cl=stereo,atrim=end={ins.length:.3f}[pa{k}]")
+        seq.append(f"[pv{k}][pa{k}]")
+    parts.append("".join(seq) + f"concat=n={len(seq)}:v=1:a=1[cv][aout]")
+
+    # 화면 덮기
+    base = "[cv]"
+    for oi, ov in enumerate(overlays):
+        segs = plan.overlay_segments(ov)
+        if not segs:
+            continue
+        ii = len(inputs) + 1
+        if is_image(ov.file):
+            inputs.append(["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{plan.length + 1:.3f}", "-i", ov.file])
+        else:
+            inputs.append(["-i", ov.file])
+        parts.append(f"[{ii}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,{norm}"
+                     + (f",split={len(segs)}" + "".join(f"[o{oi}_{q}]" for q in range(len(segs)))
+                        if len(segs) > 1 else f"[o{oi}_0]"))
+        for q, (s, e, src) in enumerate(segs):
+            if is_image(ov.file):
+                parts.append(f"[o{oi}_{q}]trim=end={e - s:.3f},setpts=PTS-STARTPTS+{s:.3f}/TB[os{oi}_{q}]")
+            else:
+                parts.append(f"[o{oi}_{q}]trim=start={src:.3f}:end={src + e - s:.3f},"
+                             f"setpts=PTS-STARTPTS+{s:.3f}/TB[os{oi}_{q}]")
+            nxt = f"[b{oi}_{q}]"
+            parts.append(f"{base}[os{oi}_{q}]overlay=0:0:eof_action=pass:enable='between(t,{s:.3f},{e:.3f})'{nxt}")
+            base = nxt
+
+    tail = []
+    if subs_file:
+        tail.append(f"subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else ""))
+    parts.append(base + (",".join(tail) if tail else "null") + "[vout]")
+    return inputs, ";".join(parts)
+
+
+def _prepare_subs(work: Path, events, o: ExportOptions, info: dict):
+    """작업 폴더에 clip.ass (+ 폰트 파일 복사). 반환: (subs_file, fonts_dir)."""
+    if not (o.burn_subs and events):
+        return None, None
+    pw, ph = play_res(o.aspect, info.get("width"), info.get("height"))
+    (work / SUB_FILE).write_text(build_ass(events, o.style, pw, ph), encoding="utf-8")
+    ff = o.style.font_file
+    if ff and Path(ff).is_file():
+        (work / FONT_DIR).mkdir(exist_ok=True)
+        shutil.copyfile(ff, work / FONT_DIR / ("font" + Path(ff).suffix.lower()))
+        return SUB_FILE, FONT_DIR
+    return SUB_FILE, None
+
+
+def media_info_any(path) -> dict:
+    """영상·사진 모두. 사진은 duration 0, has_audio False."""
+    if is_image(path):
+        info = ffmpeg_utils.media_info(Path(path))
+        return {**info, "duration": 0.0, "has_audio": False}
+    return ffmpeg_utils.media_info(Path(path))
+
+
+def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path,
+                o: ExportOptions | None = None, progress=None, ffmpeg: str | None = None,
+                inserts: list[Insert] = (), overlays: list[Overlay] = ()) -> dict:
+    """구간 [seg_s, seg_e](원본 기준)을 컷·끼워넣기·덮기 적용해 out_mp4로. 같은 이름의 .srt(릴스 시간)도 쓴다.
+    progress(0~1) 콜백. 반환: {"mp4", "srt", "duration"}."""
+    o = o or ExportOptions()
+    src, out_mp4 = Path(src), Path(out_mp4)
+    info = ffmpeg_utils.media_info(src)
+    seg_e = min(seg_e, info["duration"] or seg_e)
+    for f in [x.file for x in inserts] + [x.file for x in overlays]:
+        if not Path(f).is_file():
+            raise ffmpeg_utils.FFmpegError(f"추가한 파일을 찾을 수 없습니다: {f}")
+    ins_info = [media_info_any(x.file) for x in inserts]
+    plan = Plan(seg_s, seg_e, cuts, inserts)
+    if not plan.pieces:
+        raise ffmpeg_utils.FFmpegError("남길 구간이 없습니다 (구간 전체가 컷).")
+    total = plan.length
+
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    events = clip_subs(subs or [], plan, o)
+    out_srt = write_srt(events, out_mp4.with_suffix(".srt"))
+
+    with tempfile.TemporaryDirectory(prefix="reelcutter_") as work:
+        work = Path(work)
+        subs_file, fonts_dir = _prepare_subs(work, events, o, info)
+        tmp_out = work / "out.mp4"           # 실패 시 반쯤 쓴 파일이 남지 않게 임시로 만든 뒤 옮김
+        extra, fc = build_graph(plan, o, info, ins_info, list(overlays), subs_file, fonts_dir)
+        cmd = [ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
+               "-ss", f"{seg_s:.3f}", "-t", f"{seg_e - seg_s:.3f}", "-i", str(src)]
+        for args in extra:
+            cmd += [str(a) for a in args]
+        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
+                "-c:v", "libx264", "-preset", o.preset, "-crf", str(o.crf), "-pix_fmt", "yuv420p",
+                "-fps_mode", "cfr", "-r", f"{o.fps or round(info.get('fps') or 30, 3):g}",   # 이어 붙여도 일정한 fps
+                "-t", f"{total:.3f}", "-movflags", "+faststart", str(tmp_out)]
+        _run_with_progress(cmd, work, total, progress)
+        shutil.move(str(tmp_out), str(out_mp4))
+    return {"mp4": out_mp4, "srt": out_srt, "duration": round(total, 3)}
+
+
+def render_style_frame(src: Path, t: float, text: str, out_png: Path, o: ExportOptions | None = None,
+                       ffmpeg: str | None = None) -> Path:
+    """스타일 확인용: 원본 t초 장면 한 장에 text(줄나눔 적용)를 입혀 PNG로. 영상 인코딩 없이 빠르다."""
+    o = replace(o or ExportOptions(), burn_subs=True)
+    src, out_png = Path(src), Path(out_png)
+    info = ffmpeg_utils.media_info(src)
+    t = max(0.0, min(t, max(0.0, (info["duration"] or t) - 0.1)))
+    lines = split_for_reels([(0.0, 10.0, text)], o.style.max_chars, o.style.max_lines)
+    events = [(0.0, 10.0, lines[0].text)] if lines else []
+    W, H = output_size(o, info.get("width"), info.get("height"))
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="reelcutter_") as work:
+        work = Path(work)
+        subs_file, fonts_dir = _prepare_subs(work, events, o, info)
+        parts = _layout("[0:v]", "[lay]", o, W, H, "m", main=True)
+        sub = f"subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else "") if subs_file else "null"
+        parts.append(f"[lay]{sub}[vout]")
+        ffmpeg_utils.run([ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-ss", f"{t:.3f}",
+                          "-i", str(src), "-filter_complex", ";".join(parts), "-map", "[vout]", "-frames:v", "1",
+                          str(work / "frame.png")], cwd=work)
+        shutil.move(str(work / "frame.png"), str(out_png))
+    return out_png
+
+
+def _run_with_progress(cmd, cwd: Path, total: float, progress):
+    err_path = cwd / "ffmpeg_stderr.txt"
+    with open(err_path, "w", encoding="utf-8", errors="replace") as err:
+        proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=err,
+                                text=True, encoding="utf-8", errors="replace")
+        for line in proc.stdout:
+            if progress and line.startswith("out_time_us=") and total > 0:
+                try:
+                    progress(min(1.0, int(line.split("=")[1]) / 1e6 / total))
+                except ValueError:
+                    pass
+        proc.wait()
+    if proc.returncode != 0:
+        raise ffmpeg_utils.FFmpegError("내보내기 실패:\n" + ffmpeg_utils.tail(
+            err_path.read_text(encoding="utf-8", errors="replace")))
+    if progress:
+        progress(1.0)

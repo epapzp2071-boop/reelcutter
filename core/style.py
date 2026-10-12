@@ -1,0 +1,188 @@
+"""자막 스타일(폰트·색·위치)과 ASS 자막 파일 만들기, 설치된 폰트 목록.
+크기·두께는 모두 '세로 1920px 화면 기준 px'로 저장한다 (출력 해상도가 달라도 libass가 비율대로 맞춤)."""
+import json
+import os
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+REF_H = 1920                       # 스타일 기준 화면 높이
+
+
+@dataclass
+class SubtitleStyle:
+    font_name: str = "Malgun Gothic"   # ASS Fontname (폰트 파일 안의 이름)
+    font_file: str | None = None       # 폰트 파일 경로. 있으면 작업 폴더에 복사해 fontsdir로 넘긴다
+    size: int = 72
+    bold: bool = True
+    color: str = "#FFFFFF"
+    outline: float = 4.0
+    outline_color: str = "#000000"
+    shadow: float = 0.0
+    box: bool = False                  # 반투명 배경 박스
+    box_color: str = "#000000"
+    box_opacity: float = 0.6
+    position: float = 20.0             # 화면 아래에서 자막 아랫면까지 (% of 높이)
+    margin_x: float = 6.0              # 좌우 여백 (% of 너비)
+    max_chars: int = 16                # 한 줄 최대 글자 수
+    max_lines: int = 2
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "SubtitleStyle":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in (d or {}).items() if k in names})
+
+
+# ── ASS 만들기 ───────────────────────────────────────────────────
+
+def ass_color(hex_rgb: str, opacity: float = 1.0) -> str:
+    """#RRGGBB → &HAABBGGRR (AA: 00 불투명 ~ FF 투명)."""
+    h = hex_rgb.lstrip("#")
+    r, g, b = h[0:2], h[2:4], h[4:6]
+    a = round((1 - max(0.0, min(1.0, opacity))) * 255)
+    return f"&H{a:02X}{b}{g}{r}".upper()
+
+
+def ass_time(t: float) -> str:
+    cs = int(round(max(0.0, t) * 100))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def ass_text(text: str) -> str:
+    return text.replace("\\", "＼").replace("{", "｛").replace("}", "｝").replace("\n", "\\N")
+
+
+def play_res(aspect: str, src_w: int | None, src_h: int | None):
+    if aspect == "9:16" or not (src_w and src_h):
+        return 1080, REF_H
+    return round(REF_H * src_w / src_h), REF_H
+
+
+def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = REF_H) -> str:
+    """events: [(start, end, text)] (text 안 줄바꿈은 \\n)."""
+    st = style
+    k = play_h / REF_H
+    if st.box:
+        # BorderStyle 3: 테두리 대신 불투명 박스. 박스 색은 OutlineColour, 여백은 Outline 값
+        border, outline, shadow = 3, max(4.0, st.size * 0.18) * k, 0
+        outline_c = back_c = ass_color(st.box_color, st.box_opacity)
+    else:
+        border, outline, shadow = 1, st.outline * k, st.shadow * k
+        outline_c, back_c = ass_color(st.outline_color), ass_color("#000000", 0.5)
+    margin_lr = round(play_w * st.margin_x / 100)
+    margin_v = round(play_h * st.position / 100)
+    head = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {play_w}", f"PlayResY: {play_h}",
+        "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
+        "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding",
+        f"Style: Default,{st.font_name},{st.size * k:.1f},{ass_color(st.color)},{ass_color(st.color)},"
+        f"{outline_c},{back_c},{-1 if st.bold else 0},0,0,0,100,100,0,0,{border},{outline:.1f},{shadow:.1f},2,"
+        f"{margin_lr},{margin_lr},{margin_v},1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    body = [f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Default,,0,0,0,,{ass_text(t)}" for s, e, t in events]
+    return "\n".join(head + body) + "\n"
+
+
+# ── 폰트 목록 ────────────────────────────────────────────────────
+
+FONT_EXT = (".ttf", ".otf", ".ttc", ".otc")
+
+
+def _name(tbl, name_id, lang):
+    for rec in tbl.names:
+        if rec.nameID == name_id and rec.platformID == 3 and rec.langID == lang:
+            try:
+                return rec.toUnicode().strip()
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def read_font_faces(path: Path) -> list[dict]:
+    """폰트 파일 안의 글꼴들: [{"name": ASS용 이름, "label": 화면 표시 이름, "hangul": bool}]."""
+    import logging
+
+    from fontTools.ttLib import TTCollection, TTFont
+    logging.getLogger("fontTools").setLevel(logging.ERROR)    # 일부 폰트의 사소한 형식 경고 숨김
+    path = Path(path)
+    try:
+        fonts = TTCollection(str(path), lazy=True).fonts if path.suffix.lower() in (".ttc", ".otc") \
+            else [TTFont(str(path), lazy=True, fontNumber=0)]
+    except Exception:
+        return []
+    out = []
+    for f in fonts:
+        try:
+            tbl = f["name"]
+            en = _name(tbl, 4, 0x409) or _name(tbl, 1, 0x409) or tbl.getDebugName(4) or tbl.getDebugName(1)
+            ko = _name(tbl, 4, 0x412) or _name(tbl, 1, 0x412)
+            cmap = f.getBestCmap() or {}
+            if en:
+                out.append({"name": en, "label": f"{ko} ({en})" if ko and ko != en else en,
+                            "hangul": 0xAC00 in cmap and 0xD7A3 in cmap})
+        except Exception:
+            continue
+    return out
+
+
+def font_files() -> list[Path]:
+    """레지스트리(모든 사용자 + 현재 사용자)에 등록된 폰트 파일."""
+    if os.name != "nt":
+        return []
+    import winreg
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    out = []
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            key = winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts")
+        except OSError:
+            continue
+        with key:
+            i = 0
+            while True:
+                try:
+                    _, value, _ = winreg.EnumValue(key, i)
+                except OSError:
+                    break
+                i += 1
+                p = Path(value) if os.path.isabs(str(value)) else win_fonts / str(value)
+                if p.suffix.lower() in FONT_EXT and p.is_file():
+                    out.append(p)
+    return sorted(set(out))
+
+
+def list_fonts(cache_file: Path, hangul_only: bool = True) -> list[dict]:
+    """[{"name", "label", "file"}] 표시 이름순. 결과는 cache_file에 저장해 다음부터 빠르게."""
+    cache_file = Path(cache_file)
+    try:
+        cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    new_cache, changed = {}, False
+    for p in font_files():
+        key, mtime = str(p), p.stat().st_mtime
+        c = cache.get(key)
+        if not c or c.get("mtime") != mtime:
+            c, changed = {"mtime": mtime, "faces": read_font_faces(p)}, True
+        new_cache[key] = c
+    if changed or len(new_cache) != len(cache):
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(new_cache, ensure_ascii=False), encoding="utf-8")
+    out, seen = [], set()
+    for path, c in new_cache.items():
+        for f in c["faces"]:
+            if (hangul_only and not f["hangul"]) or f["name"] in seen:
+                continue
+            seen.add(f["name"])
+            out.append({"name": f["name"], "label": f["label"], "file": path})
+    return sorted(out, key=lambda f: f["label"].lower())
