@@ -22,11 +22,13 @@ KINDS = [
     Kind("preview", "편집 미리보기 영상", "미리보기 만들기로 만든 저해상도 영상. 다시 누르면 새로 만듭니다.", True),
     Kind("style_preview", "자막 스타일 미리보기 그림", "스타일을 바꿀 때마다 쌓이는 한 장면 그림. 필요할 때 다시 만듭니다.", True),
     Kind("thumb_preview", "썸네일 미리보기 그림", "썸네일 설정을 바꿀 때마다 쌓이는 그림 (저장한 썸네일은 그대로).", True),
+    Kind("sub_audio", "자막 듣기 소리", "자막 편집에서 ▶ 듣기로 만든 짧은 소리 조각. 다시 누르면 새로 만듭니다.", True),
     Kind("voice_unused", "안 쓰는 녹음", "엔딩 멘트에 쓰지 않는 녹음 파일 (쓰고 있는 녹음은 남김).", True),
     Kind("temp", "남은 임시 폴더", "프로그램이 비정상 종료될 때 남은 작업용 임시 폴더.", True),
     Kind("loudness", "음량 분석 결과", "무음 컷 계산용. 지우면 다음에 영상을 불러올 때 다시 분석합니다(긴 영상은 수십 초).", False),
 ]
-FOLDERS = {"preview": "preview", "style_preview": "style_preview", "thumb_preview": "thumb_preview"}
+FOLDERS = {"preview": "preview", "style_preview": "style_preview", "thumb_preview": "thumb_preview",
+           "sub_audio": "sub_audio"}
 
 
 def _projects(workspace: Path):

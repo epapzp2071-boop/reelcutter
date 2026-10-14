@@ -13,8 +13,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-from core import cache, ffmpeg_utils, highlights, history, silence, waveform
-from core.export import ExportOptions, export_clip, preview_options, render_style_frame
+from core import cache, ffmpeg_utils, highlights, history, silence, sub_edit, waveform
+from core.export import ExportOptions, audio_clip, export_clip, preview_options, render_style_frame
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project
@@ -757,43 +757,177 @@ def revert_range(seg_s, seg_e):
     S.sub_ver = S.get("sub_ver", 0) + 1
 
 
-def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
-    """구간 자막 표 편집: 시간·문구 수정, 줄 추가(표 아래 +)·삭제(문구 비우기 또는 행 삭제)."""
+def _seg_index(allsubs, seg_s, seg_e):
+    return [i for i, x in enumerate(allsubs) if x[1] > seg_s and x[0] < seg_e]
+
+
+def _sub_apply(sel, seg_s, seg_e, op, *args):
+    """버튼 콜백: 선택한 자막에 편집 op를 적용하고, 결과 자막으로 선택을 옮긴다."""
     allsubs = active_subs()
-    idx = [i for i, x in enumerate(allsubs) if x[1] > seg_s and x[0] < seg_e]
-    with st.expander(f"자막 편집 ({len(idx)}줄)", expanded=False):
-        st.caption("시간은 **원본 영상 기준 초**입니다. `|` = 그 자리에서 줄바꿈, `||` = 그 자리에서 다음 화면으로 나누기. "
-                   "문구를 비우거나 행을 지우면 삭제, 표 아래 **+** 로 줄 추가.")
-        rows = [{"시작": allsubs[i][0], "끝": allsubs[i][1],
-                 "릴스에서": f"{plan.view_of_orig(allsubs[i][0]):.2f}초",
-                 "자막": allsubs[i][2]} for i in idx]
-        edited = st.data_editor(
-            rows, hide_index=True, width="stretch", num_rows="dynamic",
-            key=f"sub_editor_{sel}_{seg_s}_{seg_e}_{S.get('sub_ver', 0)}",
-            disabled=["릴스에서"],
-            column_config={
-                "시작": st.column_config.NumberColumn(format="%.2f", step=0.05, min_value=0.0, width="small"),
-                "끝": st.column_config.NumberColumn(format="%.2f", step=0.05, min_value=0.0, width="small"),
-                "릴스에서": st.column_config.TextColumn(width="small"),
-                "자막": st.column_config.TextColumn(width="large"),
-            })
-        new = [(r.get("시작"), r.get("끝"), (r.get("자막") or "").strip()) for r in edited]
-        old = [(r["시작"], r["끝"], r["자막"]) for r in rows]
-        if new != old:
-            incomplete = [r for r in new if r[2] and (r[0] is None or r[1] is None)]
-            bad = [r for r in new if r[2] and r[0] is not None and r[1] is not None and r[1] <= r[0]]
-            if incomplete:
-                st.warning("새 줄의 시작·끝 시간을 입력하세요.")
-            elif bad:
-                st.warning("끝 시간이 시작보다 뒤여야 합니다.")
-            else:
-                others = [x for i, x in enumerate(allsubs) if i not in set(idx)]
-                pj.set_subtitles(others + [r for r in new if r[2]])
-                save()
-                S.sub_ver = S.get("sub_ver", 0) + 1
-                S.pop("preview", None)
-                st.rerun()
-        st.button("이 구간 자막을 원본 SRT로 되돌리기", on_click=revert_range, args=(seg_s, seg_e))
+    idx = _seg_index(allsubs, seg_s, seg_e)
+    j = min(S.get(f"sub_pick_{sel}", 0), max(0, len(idx) - 1))
+    i = idx[j] if idx else None
+    if op == "add_first":
+        new_all, focus = sub_edit.insert_after(allsubs, None, at=args[0])
+    elif i is None:
+        return
+    elif op == "text":
+        text = S.get(args[0], "").strip()
+        new_all, focus = sub_edit.delete(allsubs, i) if not text else sub_edit.update(allsubs, i, text=text)
+    elif op == "time":
+        s, e = S.get(args[0]), S.get(args[1])
+        if s is None or e is None or e - s < 0.05:
+            S.sub_msg = "끝 시간이 시작보다 뒤여야 합니다."
+            return
+        new_all, focus = sub_edit.update(allsubs, i, start=s, end=e)
+    else:
+        fn = {"split": sub_edit.split, "line": sub_edit.line_break, "merge": sub_edit.merge_next,
+              "add": sub_edit.insert_after, "delete": sub_edit.delete}[op]
+        new_all, focus = fn(allsubs, i, *[S.get(a, a) if isinstance(a, str) else a for a in args])
+    pj.set_subtitles(new_all)
+    save()
+    S.sub_ver = S.get("sub_ver", 0) + 1
+    S.pop("preview", None)
+    if focus is not None:                               # 선택을 바뀐 자막으로 (정렬 후 위치)
+        seg = [x for x in active_subs() if x[1] > seg_s and x[0] < seg_e]
+        k = min(range(len(seg)), key=lambda q: (seg[q][2] != focus[2], abs(seg[q][0] - focus[0])), default=0)
+        S[f"sub_pick_{sel}"] = k
+        if op == "add":
+            S.sub_focus_text = True                     # 새 자막은 문구 칸을 바로 고치게 안내
+
+
+def _sub_nav(sel, n, delta):
+    k = f"sub_pick_{sel}"
+    S[k] = max(0, min(n - 1, S.get(k, 0) + delta))
+    if S.get("sub_autoplay", True):
+        S.sub_play_req = S.get("sub_play_req", 0) + 1
+
+
+def _sub_play():
+    S.sub_play_req = S.get("sub_play_req", 0) + 1
+
+
+def _sub_picked():
+    if S.get("sub_autoplay", True):
+        S.sub_play_req = S.get("sub_play_req", 0) + 1
+
+
+def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
+    """자막 한 줄씩 듣고 고치기: 왼쪽 목록에서 고르고, 오른쪽에서 듣기·문구·시간·나누기·합치기·추가·삭제."""
+    allsubs = active_subs()
+    idx = _seg_index(allsubs, seg_s, seg_e)
+    seg = [allsubs[i] for i in idx]
+    st.subheader(f"자막 편집 ({len(seg)}줄)")
+    ver = S.get("sub_ver", 0)
+    if not seg:
+        st.info("이 구간에 자막이 없습니다.")
+        st.button("➕ 구간 맨 앞에 자막 추가", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add_first", seg_s))
+    else:
+        pick = f"sub_pick_{sel}"
+        if S.get(pick, 0) >= len(seg):
+            S[pick] = len(seg) - 1
+        left, right = st.columns([2, 3])
+        with left:
+            st.caption("자막을 누르면 오른쪽에서 듣고 고칠 수 있습니다. 시간은 **릴스 기준**.")
+            with st.container(height=420):
+                st.radio("자막", list(range(len(seg))), key=pick, label_visibility="collapsed", on_change=_sub_picked,
+                         format_func=lambda j: f"{plan.view_of_orig(seg[j][0]):5.1f}초 · "
+                                               + (seg[j][2].replace(" || ", " ⏎⏎ ").replace(" | ", " ⏎ ")[:40]))
+        j = S[pick]
+        i = idx[j]
+        s, e, text = seg[j]
+        with right:
+            n1, n2, n3, n4 = st.columns([1, 1.3, 1, 1.6], vertical_alignment="center")
+            n1.button("◀ 이전", on_click=_sub_nav, args=(sel, len(seg), -1), disabled=j == 0, width="stretch")
+            n2.button("▶ 듣기", type="primary", on_click=_sub_play, width="stretch")
+            n3.button("다음 ▶", on_click=_sub_nav, args=(sel, len(seg), 1), disabled=j >= len(seg) - 1, width="stretch")
+            n4.toggle("넘기면 바로 듣기", True, key="sub_autoplay")
+            with st.popover("듣기 설정"):
+                st.slider("앞뒤 여유 (초)", 0.0, 1.5, 0.3, 0.1, key="sub_pad",
+                          help="자막 시간 앞뒤로 조금 더 들려줍니다. 말이 잘리는지 확인할 때 늘리세요.")
+            slots = [st.empty(), st.empty()]            # 같은 자막을 다시 눌러도 처음부터 재생되게 자리를 번갈아 씀
+            req = S.get("sub_play_req", 0)
+            if req and S.get("sub_play_seen") != req:   # 새 재생 요청 → 지금 고른 자막을 재생
+                S.sub_play_seen, S.sub_play_i = req, i
+            if req and S.get("sub_play_i") == i:
+                try:
+                    clip = audio_clip(Path(pj.source_video), s, e, pj.dir / "sub_audio", pad=S.get("sub_pad", 0.3))
+                    slots[req % 2].audio(str(clip), format="audio/mp4", autoplay=True)
+                except FFmpegError as err:
+                    show_ffmpeg_error(err)
+            st.caption(f"릴스 {plan.view_of_orig(s):.2f}~{plan.view_of_orig(e):.2f}초 · 길이 {e - s:.2f}초 "
+                       f"(원본 {short_time(s)})")
+            if S.pop("sub_focus_text", False):
+                st.info("새 자막을 넣었습니다. 아래 문구를 고치세요.")
+            tk = f"sub_txt_{sel}_{i}_{ver}"
+            st.text_area("문구", text, key=tk, height=80, on_change=_sub_apply, args=(sel, seg_s, seg_e, "text", tk),
+                         help="`|` = 줄바꿈, `||` = 다음 화면으로. 문구를 모두 지우면 이 자막이 삭제됩니다.")
+            sk, ek = f"sub_s_{sel}_{i}_{ver}", f"sub_e_{sel}_{i}_{ver}"
+            c1, c2 = st.columns(2)
+            c1.number_input("시작 (원본 초)", 0.0, None, float(s), 0.05, format="%.2f", key=sk,
+                            on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", sk, ek))
+            c2.number_input("끝 (원본 초)", 0.0, None, float(e), 0.05, format="%.2f", key=ek,
+                            on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", sk, ek))
+            if S.get("sub_msg"):
+                st.warning(S.pop("sub_msg"))
+
+            words = sub_edit.tokens(text)
+            if len(words) >= 2:
+                st.markdown("**✂️ 나누기** — 나눌 자리를 고르세요")
+                kk = f"sub_cut_{sel}_{i}_{ver}"
+                st.select_slider("나눌 자리", list(range(1, len(words))), value=max(1, len(words) // 2), key=kk,
+                                 label_visibility="collapsed",
+                                 format_func=lambda k: f"{' '.join(words[:k])[-14:]}  ✂  {' '.join(words[k:])[:14]}")
+                b1, b2 = st.columns(2)
+                b1.button("두 자막으로 나누기", on_click=_sub_apply, args=(sel, seg_s, seg_e, "split", kk), width="stretch",
+                          help="앞뒤가 따로 나오는 두 자막이 됩니다. 시간은 글자 수만큼 나눕니다.")
+                b2.button("같은 화면에서 줄바꿈", on_click=_sub_apply, args=(sel, seg_s, seg_e, "line", kk), width="stretch",
+                          help="한 자막 안에서 두 줄로 보이게 합니다.")
+            d1, d2, d3 = st.columns(3)
+            d1.button("⤵ 다음 자막과 합치기", on_click=_sub_apply, args=(sel, seg_s, seg_e, "merge"),
+                      disabled=i + 1 >= len(allsubs), width="stretch")
+            d2.button("➕ 바로 뒤에 새 자막", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add"), width="stretch",
+                      help="이 자막 끝에서 다음 자막 전까지(최대 2초)에 새 자막을 넣습니다.")
+            d3.button("🗑 이 자막 삭제", on_click=_sub_apply, args=(sel, seg_s, seg_e, "delete"), width="stretch")
+
+    with st.expander("표로 한꺼번에 고치기 · 원본 SRT로 되돌리기"):
+        subtitle_table(sel, seg_s, seg_e, plan, allsubs, idx)
+
+
+def subtitle_table(sel, seg_s, seg_e, plan: Plan, allsubs, idx):
+    """구간 자막 표 편집: 시간·문구 수정, 줄 추가(표 아래 +)·삭제(문구 비우기 또는 행 삭제)."""
+    st.caption("시간은 **원본 영상 기준 초**입니다. `|` = 그 자리에서 줄바꿈, `||` = 그 자리에서 다음 화면으로 나누기. "
+               "문구를 비우거나 행을 지우면 삭제, 표 아래 **+** 로 줄 추가.")
+    rows = [{"시작": allsubs[i][0], "끝": allsubs[i][1],
+             "릴스에서": f"{plan.view_of_orig(allsubs[i][0]):.2f}초",
+             "자막": allsubs[i][2]} for i in idx]
+    edited = st.data_editor(
+        rows, hide_index=True, width="stretch", num_rows="dynamic",
+        key=f"sub_editor_{sel}_{seg_s}_{seg_e}_{S.get('sub_ver', 0)}",
+        disabled=["릴스에서"],
+        column_config={
+            "시작": st.column_config.NumberColumn(format="%.2f", step=0.05, min_value=0.0, width="small"),
+            "끝": st.column_config.NumberColumn(format="%.2f", step=0.05, min_value=0.0, width="small"),
+            "릴스에서": st.column_config.TextColumn(width="small"),
+            "자막": st.column_config.TextColumn(width="large"),
+        })
+    new = [(r.get("시작"), r.get("끝"), (r.get("자막") or "").strip()) for r in edited]
+    old = [(r["시작"], r["끝"], r["자막"]) for r in rows]
+    if new != old:
+        incomplete = [r for r in new if r[2] and (r[0] is None or r[1] is None)]
+        bad = [r for r in new if r[2] and r[0] is not None and r[1] is not None and r[1] <= r[0]]
+        if incomplete:
+            st.warning("새 줄의 시작·끝 시간을 입력하세요.")
+        elif bad:
+            st.warning("끝 시간이 시작보다 뒤여야 합니다.")
+        else:
+            others = [x for i, x in enumerate(allsubs) if i not in set(idx)]
+            pj.set_subtitles(others + [r for r in new if r[2]])
+            save()
+            S.sub_ver = S.get("sub_ver", 0) + 1
+            S.pop("preview", None)
+            st.rerun()
+    st.button("이 구간 자막을 원본 SRT로 되돌리기", on_click=revert_range, args=(seg_s, seg_e))
 
 
 @st.cache_data(show_spinner=False)

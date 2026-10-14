@@ -314,6 +314,22 @@ def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path
     return {"mp4": out_mp4, "srt": out_srt, "duration": round(total, 3)}
 
 
+def audio_clip(src: Path, start: float, end: float, cache_dir: Path, pad: float = 0.3,
+               ffmpeg: str | None = None) -> Path:
+    """자막 확인용: 원본 [start - pad, end + pad] 소리만 잘라 작은 m4a로 (컷 적용 전 원래 소리).
+    같은 구간은 cache_dir에 남겨 다시 쓴다."""
+    a, b = max(0.0, start - pad), end + pad
+    out = Path(cache_dir) / f"{Path(src).stem[:20]}_{a:.2f}-{b:.2f}.m4a"
+    if out.exists():
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name("tmp_" + out.name)
+    ffmpeg_utils.run([ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}",
+                      "-i", str(src), "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k", str(tmp)])
+    tmp.replace(out)
+    return out
+
+
 def render_style_frame(src: Path, t: float, text: str, out_png: Path, o: ExportOptions | None = None,
                        ffmpeg: str | None = None) -> Path:
     """스타일 확인용: 원본 t초 장면 한 장에 text(줄나눔 적용)를 입혀 PNG로. 영상 인코딩 없이 빠르다."""
