@@ -67,7 +67,7 @@ reelcutter/
 │  ├─ compose.py             # 릴스 구성(Plan): 원본 구간 + 컷 + 끼워넣기 + 화면 덮기, 원본↔릴스 시간 변환
 │  ├─ style.py               # 자막 스타일(폰트·색·위치) → ASS 파일, 설치된 폰트 목록(fontTools)
 │  ├─ export.py              # 구간 자르기 + 9:16 + 자막 입히기, 스타일 미리보기 한 장면
-│  └─ capcut_export.py       # (선택) pyCapCut으로 캡컷 프로젝트 생성
+│  └─ capcut_export.py       # (선택) pycapcut으로 캡컷 초안 생성 — 타임라인 그대로(본편 조각·끼워넣기·덮기·배속·자막 텍스트)
 ├─ prompts/
 │  ├─ highlight_ko.md        # 후보 추천 프롬프트 (시스템 프롬프트)
 │  └─ highlight_schema.json  # 후보 JSON 스키마 (4.2)
@@ -81,7 +81,8 @@ reelcutter/
 │  ├─ test_silence.py        # ffmpeg로 합성 오디오 만들어 테스트
 │  ├─ test_export.py         # 한글 경로 합성 영상 → 9:16 + 자막 내보내기
 │  ├─ test_style.py          # ASS 스타일, 수동 줄바꿈, 자막 편집 저장
-│  ├─ test_compose.py        # 끼워넣기·덮기 시간 계산
+│  ├─ test_compose.py        # 끼워넣기·덮기 시간 계산, 배속 시간
+│  ├─ test_capcut.py         # 캡컷 초안 트랙·시간·메타 (pycapcut 설치 시)
 │  └─ fake_claude/fake_claude.py  # 가짜 claude 실행파일
 └─ workspace/                # 결과물 (git 제외)
 ```
@@ -335,10 +336,17 @@ class ManualProvider:
   - **Windows 경로 주의**: 필터 안에서는 드라이브 콜론을 이스케이프해야 한다 (`subtitles='C\:/work/clip.srt'`). 가장 안전한 방법은 SRT를 작업 폴더에 영문 이름으로 복사하고 `cwd`를 그 폴더로 지정해 상대 경로로 넘기는 것이다.
   - 한글 폰트: `force_style='FontName=Malgun Gothic,FontSize=..,Outline=..,Alignment=2,MarginV=..'`. 릴스 하단 UI에 가리지 않도록 `MarginV`는 화면 높이의 약 20% 위치로 잡는다.
 - 출력: H.264 + AAC, 1080x1920, 30fps(원본 fps 유지 옵션).
+- (개정 2026-10-14) **HDR 원본 → SDR**: 휴대폰 HDR(HLG `arib-std-b67`, PQ `smpte2084`, BT.2020 10비트)은 톤 매핑 없이 8비트로 줄이면 HLG 표시가 남아 플레이어·인스타가 HDR로 해석해 **너무 밝게** 나온다. 화면 크기를 맞춘 뒤 `zscale`(선형화, HLG npl=203/PQ 100) → `tonemap`(기본 mobius param 0.3, 옵션 hable) → BT.709로 바꾸고(`to_sdr`, 끼워넣기·덮기 파일도 각자 판단), 출력에 `-colorspace/-color_primaries/-color_trc bt709 -color_range tv`를 붙인다. 스타일 미리보기 PNG도 같은 변환.
+- (개정 2026-10-14) **배속**: 릴스 하나 전체에 적용(`clip["speed"]`, 0.5~2x). 덮기까지 얹은 뒤 `setpts=PTS/배속,fps`, 소리는 `atempo`(0.5~2 범위로 나눠 연결, 음높이 유지). 자막은 배속 후 시간(`clip_subs`), 화면 입력·표시는 `Plan.view/orig_of_view`(배속 후 시간).
 - (구현 메모) 원본은 `-ss 구간시작 -t 길이`로 입력 단계에서 자르고, 필터의 `trim`은 구간 기준 시간을 쓴다. `force_style` 값은 libass 기준 높이 288 단위(FontSize = 288 × px/1920, MarginV ≈ 58). 결과는 임시 폴더에 만든 뒤 옮긴다.
 - ffmpeg는 항상 `subprocess.run([...], check=True)`처럼 **인자 리스트**로 호출한다 (shell 문자열 금지, 한글 경로 대응).
 
-### 5.7 (선택) 캡컷 프로젝트 — `core/capcut_export.py`
+### 5.7 (선택) 캡컷 프로젝트 — `core/capcut_export.py` (구현 2026-10-14)
+- 구현: `pycapcut==0.0.3`(PyPI). 저장소에 라이선스 표기가 없어 **코드를 복사하지 않고 설치해서만** 쓴다. 초안 폴더는 `CAPCUT_DRAFT_DIR` 또는 `%LOCALAPPDATA%/CapCut/User Data/Projects/com.lveditor.draft`.
+- 트랙: `본편`(Plan 조각 순서대로 원본 조각·끼워넣기, `source_timerange` + `speed`, 정수 µs로 이어 붙여 틈·겹침 방지, 9:16은 '꽉 채움' 배율 또는 흐림 배경 채우기), `덮기`(B롤, 소리 0), `자막`(자막 한 줄 = TextSegment, 크기 `px/12`·위치 `transform_y` 근사, 배경 박스/테두리). 폰트는 캡컷 기본. 같은 이름 초안이 있으면 `이름 (2)`.
+- pycapcut이 비워 두는 `draft_meta_info.json`의 이름·경로·생성 시각·길이를 채운다(`_fill_meta`). 캡컷이 켜져 있으면 재시작해야 목록에 보인다.
+- 실패는 `CapCutError`로 화면에 표시하고 mp4/SRT 내보내기에는 영향 없음.
+- (초기 설계 메모)
 - `pyCapCut` (https://github.com/GuanYixuan/pyCapCut)으로 구간 영상 + SRT 자막을 넣은 프로젝트를 생성한다. 이 라이브러리는 구간 자르기와 SRT 불러오기를 지원한다.
 - 제약: 생성된 프로젝트는 **Windows용 캡컷**에서 열어 내보내야 한다. 암호화된 프로젝트 파일은 다룰 수 없다. 캡컷 업데이트로 깨질 수 있으므로 실패해도 다른 기능에 영향이 없어야 한다.
 - 사용 전 **pyCapCut의 LICENSE를 확인**하고 README에 적는다.

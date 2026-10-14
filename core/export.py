@@ -28,6 +28,37 @@ class ExportOptions:
     style: SubtitleStyle = field(default_factory=SubtitleStyle)
     crf: int = 20
     preset: str = "medium"
+    hdr_tonemap: str = "mobius"    # HDR(휴대폰 HLG 등) 원본을 일반 화면용으로 바꾸는 방식: "mobius"(자연스럽게) | "hable"(차분하게)
+    speed: float = 1.0             # 배속 (영상 전체). 소리는 음높이 유지(atempo)
+
+
+def to_sdr(info: dict, o: ExportOptions) -> str:
+    """HDR 원본이면 SDR(BT.709)로 톤 매핑하는 필터들 (끝에 쉼표). 아니면 "".
+    톤 매핑 없이 8비트로만 줄이면 HLG 값을 그대로 SDR로 보여줘 허옇게 뜨거나, HDR 표시가 남아 너무 밝게 나온다."""
+    if not ffmpeg_utils.is_hdr(info):
+        return ""
+    trc = info["color_transfer"]
+    npl = 203 if trc == "arib-std-b67" else 100          # HLG 기준 백색 203nit, PQ는 100nit 기준
+    tm = "mobius:param=0.3" if o.hdr_tonemap == "mobius" else "hable"
+    return (f"zscale=tin={trc}:min={info.get('color_space') or 'bt2020nc'}:pin={info.get('color_primaries') or 'bt2020'}"
+            f":rin=tv:t=linear:npl={npl},format=gbrpf32le,zscale=p=bt709,"
+            f"tonemap=tonemap={tm}:desat=0,zscale=t=bt709:m=bt709:r=tv,")
+
+
+SDR_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+
+
+def atempo_chain(speed: float) -> str:
+    """atempo는 한 번에 0.5~2.0배만 되므로 나눠서 잇는다."""
+    parts, s = [], speed
+    while s > 2.0:
+        parts.append("atempo=2.0")
+        s /= 2.0
+    while s < 0.5:
+        parts.append("atempo=0.5")
+        s /= 0.5
+    parts.append(f"atempo={s:.6g}")
+    return ",".join(parts)
 
 
 def preview_options(base: ExportOptions | None = None) -> ExportOptions:
@@ -46,7 +77,9 @@ def clip_subs(subs, plan: Plan, o: ExportOptions):
     """구간 자막: 구간 기준 이동 + 컷 적용 + 릴스용 줄나눔 + 끼워넣기만큼 밀기. subs: [(s, e, text)] 원본 기준."""
     main = split_for_reels(segment_subs(subs, plan.seg_s, plan.seg_e, plan.cuts),
                            o.style.max_chars, o.style.max_lines)
-    return plan.map_events([s.as_tuple() for s in main])
+    events = plan.map_events([s.as_tuple() for s in main])
+    sp = o.speed or 1.0                                  # 배속이면 최종 영상 시간 = 릴스 시간 / 배속
+    return [(round(a / sp, 3), round(b / sp, 3), t) for a, b, t in events] if sp != 1.0 else events
 
 
 def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main: bool) -> list[str]:
@@ -65,12 +98,16 @@ def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main
 
 
 def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], overlays: list[Overlay],
-                subs_file: str | None, fonts_dir: str | None):
+                subs_file: str | None, fonts_dir: str | None, ov_info: list[dict] | None = None):
     """filter_complex 문자열과 입력 목록. 입력 0 = 원본(-ss seg_s), 그다음 끼워넣기들, 그다음 덮기들.
     반환: (inputs: [[ffmpeg 입력 인자...]], graph: str)"""
     W, H = output_size(o, info.get("width"), info.get("height"))
     fps = o.fps or round(info.get("fps") or 30, 3)
-    norm = f"fps={fps:g},format=yuv420p"
+    ov_info = ov_info or [{} for _ in overlays]
+
+    def norm_for(i: dict) -> str:                       # 화면 크기 맞춘 뒤: (HDR→SDR) + fps + 8비트
+        return f"{to_sdr(i, o)}fps={fps:g},format=yuv420p"
+    norm = norm_for(info)
     inputs, parts = [], []
     mains = [p for p in plan.pieces if p.kind == "main"]
 
@@ -104,14 +141,14 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
             parts.append(f"[{ii}:v]setpts=PTS-STARTPTS[iv{k}]")
             parts += _layout(f"[iv{k}]", f"[il{k}]", o, W, H, f"i{k}", main=False)
             # 길이를 정확히 맞춘다 (짧으면 마지막 화면 유지)
-            parts.append(f"[il{k}]{norm},tpad=stop_mode=clone:stop_duration={ins.length:.3f},"
+            parts.append(f"[il{k}]{norm_for(ins_info[p.index])},tpad=stop_mode=clone:stop_duration={ins.length:.3f},"
                          f"trim=end={ins.length:.3f},setpts=PTS-STARTPTS[pv{k}]")
             if ins.audio and ins_info[p.index].get("has_audio"):
                 parts.append(f"[{ii}:a]{AUDIO_FMT},asetpts=PTS-STARTPTS,apad,atrim=end={ins.length:.3f}[pa{k}]")
             else:
                 parts.append(f"anullsrc=r=48000:cl=stereo,atrim=end={ins.length:.3f}[pa{k}]")
         seq.append(f"[pv{k}][pa{k}]")
-    parts.append("".join(seq) + f"concat=n={len(seq)}:v=1:a=1[cv][aout]")
+    parts.append("".join(seq) + f"concat=n={len(seq)}:v=1:a=1[cv][ca]")
 
     # 화면 덮기
     base = "[cv]"
@@ -124,7 +161,8 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
             inputs.append(["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{plan.length + 1:.3f}", "-i", ov.file])
         else:
             inputs.append(["-i", ov.file])
-        parts.append(f"[{ii}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,{norm}"
+        parts.append(f"[{ii}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,"
+                     f"{norm_for(ov_info[oi])}"
                      + (f",split={len(segs)}" + "".join(f"[o{oi}_{q}]" for q in range(len(segs)))
                         if len(segs) > 1 else f"[o{oi}_0]"))
         for q, (s, e, src) in enumerate(segs):
@@ -138,7 +176,12 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
             base = nxt
 
     tail = []
-    if subs_file:
+    if abs(o.speed - 1.0) > 1e-6:                       # 배속: 화면은 시간축 압축 후 fps 다시 맞춤, 소리는 음높이 유지
+        tail += [f"setpts=PTS/{o.speed:.6g}", f"fps={fps:g}"]
+        parts.append(f"[ca]{atempo_chain(o.speed)}[aout]")
+    else:
+        parts.append("[ca]anull[aout]")
+    if subs_file:                                       # 자막은 배속 적용 뒤 시간으로 만든다 (clip_subs)
         tail.append(f"subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else ""))
     parts.append(base + (",".join(tail) if tail else "null") + "[vout]")
     return inputs, ";".join(parts)
@@ -179,10 +222,11 @@ def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path
         if not Path(f).is_file():
             raise ffmpeg_utils.FFmpegError(f"추가한 파일을 찾을 수 없습니다: {f}")
     ins_info = [media_info_any(x.file) for x in inserts]
+    ov_info = [media_info_any(x.file) for x in overlays]
     plan = Plan(seg_s, seg_e, cuts, inserts)
     if not plan.pieces:
         raise ffmpeg_utils.FFmpegError("남길 구간이 없습니다 (구간 전체가 컷).")
-    total = plan.length
+    total = plan.length / (o.speed or 1.0)
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     events = clip_subs(subs or [], plan, o)
@@ -192,13 +236,14 @@ def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path
         work = Path(work)
         subs_file, fonts_dir = _prepare_subs(work, events, o, info)
         tmp_out = work / "out.mp4"           # 실패 시 반쯤 쓴 파일이 남지 않게 임시로 만든 뒤 옮김
-        extra, fc = build_graph(plan, o, info, ins_info, list(overlays), subs_file, fonts_dir)
+        extra, fc = build_graph(plan, o, info, ins_info, list(overlays), subs_file, fonts_dir, ov_info)
         cmd = [ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
                "-ss", f"{seg_s:.3f}", "-t", f"{seg_e - seg_s:.3f}", "-i", str(src)]
         for args in extra:
             cmd += [str(a) for a in args]
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
                 "-c:v", "libx264", "-preset", o.preset, "-crf", str(o.crf), "-pix_fmt", "yuv420p",
+                *SDR_TAGS,                                                   # 결과는 항상 일반(SDR) BT.709로 표시
                 "-fps_mode", "cfr", "-r", f"{o.fps or round(info.get('fps') or 30, 3):g}",   # 이어 붙여도 일정한 fps
                 "-t", f"{total:.3f}", "-movflags", "+faststart", str(tmp_out)]
         _run_with_progress(cmd, work, total, progress)
@@ -222,7 +267,7 @@ def render_style_frame(src: Path, t: float, text: str, out_png: Path, o: ExportO
         subs_file, fonts_dir = _prepare_subs(work, events, o, info)
         parts = _layout("[0:v]", "[lay]", o, W, H, "m", main=True)
         sub = f"subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else "") if subs_file else "null"
-        parts.append(f"[lay]{sub}[vout]")
+        parts.append(f"[lay]{to_sdr(info, o)}{sub}[vout]")          # 미리보기도 최종 영상과 같은 색
         ffmpeg_utils.run([ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-ss", f"{t:.3f}",
                           "-i", str(src), "-filter_complex", ";".join(parts), "-map", "[vout]", "-frames:v", "1",
                           str(work / "frame.png")], cwd=work)

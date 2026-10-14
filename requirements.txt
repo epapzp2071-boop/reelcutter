@@ -6,3 +6,4 @@ python-dotenv>=1.0
 plotly>=5.20
 fonttools>=4.40
 pytest>=8.0
+pycapcut==0.0.3        # (선택) 캡컷 프로젝트 만들기. 라이선스 표기 없음 → 설치해서만 사용

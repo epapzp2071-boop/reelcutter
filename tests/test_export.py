@@ -101,3 +101,44 @@ def test_insert_content_order(tmp_path):
     assert r[0] > 200 and r[1] < 60               # 끼워넣은 빨강 (2~3초)
     assert b[2] > 200 and b[0] < 60               # 덮은 파랑 (본편 4~5 → 릴스 5~6초)
     assert min(_color_at(out, 6.5)) > 200         # 덮기 끝나면 다시 본편
+
+
+def test_atempo_chain():
+    from core.export import atempo_chain
+    assert atempo_chain(1.5) == "atempo=1.5"
+    assert atempo_chain(3.0) == "atempo=2.0,atempo=1.5"
+    assert atempo_chain(0.25) == "atempo=0.5,atempo=0.5"
+
+
+def test_speed_export(src, tmp_path):
+    out = tmp_path / "배속.mp4"
+    res = export_clip(src, 2.0, 10.0, CUTS, SUBS, out, ExportOptions(preset="ultrafast", speed=1.5))
+    info = media_info(out)
+    assert res["duration"] == pytest.approx(6.5 / 1.5, abs=0.01)
+    assert abs(info["duration"] - 6.5 / 1.5) < 0.1 and abs(info["fps"] - 30) < 0.01
+    subs = read_srt(res["srt"])
+    assert subs[-1].end <= 6.5 / 1.5 + 0.01                     # 자막도 배속만큼 당겨짐
+
+
+def _probe_color(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=color_transfer,color_primaries,color_space", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def test_hdr_source_is_tonemapped_to_sdr(tmp_path):
+    hdr = tmp_path / "휴대폰 HDR.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=2",
+                    "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libx265", "-preset", "ultrafast",
+                    "-x265-params", "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+                    "-pix_fmt", "yuv420p10le",
+                    "-color_trc", "arib-std-b67", "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
+                    "-c:a", "aac", "-shortest", str(hdr)], check=True)
+    assert media_info(hdr)["color_transfer"] == "arib-std-b67"
+    out = export_clip(hdr, 0, 2, [], [(0.2, 1.5, "에이치디알")], tmp_path / "sdr.mp4",
+                      ExportOptions(preset="ultrafast"),
+                      inserts=[Insert(str(hdr), at=1.0, length=0.5)])["mp4"]
+    assert _probe_color(out) == "bt709,bt709,bt709"
+    from core.export import render_style_frame
+    assert render_style_frame(hdr, 1.0, "미리보기", tmp_path / "f.png").exists()

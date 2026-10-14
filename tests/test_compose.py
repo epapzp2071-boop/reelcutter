@@ -53,3 +53,10 @@ def test_overlay_segments():
 def test_from_dicts_and_image():
     assert from_dicts(Insert, [{"file": "x.png", "at": 1, "length": 2, "모름": 0}])[0].length == 2
     assert is_image("사진.JPG") and not is_image("a.mp4")
+
+
+def test_view_time_with_speed():
+    p = Plan(0, 10, [], [Insert("a.mp4", at=4.0, length=2.0)], speed=2.0)
+    assert p.length == pytest.approx(12.0) and p.view_length == pytest.approx(6.0)
+    assert p.view_of_orig(5.0) == pytest.approx(3.5)            # (5 + 2) / 2
+    assert p.orig_of_view(3.5) == pytest.approx(5.0)

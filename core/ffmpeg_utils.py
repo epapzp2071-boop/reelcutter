@@ -60,4 +60,26 @@ def media_info(path: Path) -> dict:
         "height": int(v["height"]) if v else None,
         "fps": fps,
         "has_audio": a is not None,
+        "color_transfer": (v or {}).get("color_transfer"),
+        "color_primaries": (v or {}).get("color_primaries"),
+        "color_space": (v or {}).get("color_space"),
+        "rotation": _rotation(v),
     }
+
+
+HDR_TRANSFERS = ("arib-std-b67", "smpte2084")          # HLG(휴대폰 HDR), PQ(HDR10)
+
+
+def is_hdr(info: dict) -> bool:
+    return info.get("color_transfer") in HDR_TRANSFERS
+
+
+def _rotation(v) -> int:
+    """휴대폰 영상의 회전 정보(도). 없으면 0."""
+    for sd in (v or {}).get("side_data_list", []) or []:
+        if "rotation" in sd:
+            return int(sd["rotation"])
+    try:
+        return int((v or {}).get("tags", {}).get("rotate", 0))
+    except ValueError:
+        return 0

@@ -65,8 +65,9 @@ class Piece:
 class Plan:
     """구간 + 컷 + 끼워넣기 → 이어 붙일 조각 목록과 시간 변환."""
 
-    def __init__(self, seg_s: float, seg_e: float, cuts, inserts: list[Insert] = ()):
+    def __init__(self, seg_s: float, seg_e: float, cuts, inserts: list[Insert] = (), speed: float = 1.0):
         self.seg_s, self.seg_e = seg_s, seg_e
+        self.speed = speed or 1.0       # 배속. 아래 '릴스 시간'은 배속 전, view()는 배속 후(최종 영상에서 보이는 시간)
         cuts = merge_cuts(tuple(c) for c in cuts)
         self.cuts = cuts                                   # 원본 기준
         self.inner = merge_cuts(segment_cuts(seg_s, seg_e, cuts))
@@ -120,6 +121,23 @@ class Plan:
     @property
     def length(self) -> float:
         return sum(p.length for p in self.pieces)
+
+    # ── 배속 후 시간(최종 영상에서 보이는 시간) ──
+    def view(self, t: float) -> float:
+        return t / self.speed
+
+    def unview(self, t: float) -> float:
+        return t * self.speed
+
+    @property
+    def view_length(self) -> float:
+        return self.length / self.speed
+
+    def orig_of_view(self, t: float) -> float:
+        return self.orig_of_out(self.unview(t))
+
+    def view_of_orig(self, t: float) -> float:
+        return self.view(self.out_of_orig(t))
 
     # ── 조각 만들기 ──
     def _build(self) -> list[Piece]:

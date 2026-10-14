@@ -20,6 +20,7 @@ from core.project import Project, safe_name
 from core.project import load_default_style, same_file, save_default_style
 from core.style import SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt
+from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.compose import Insert, Overlay, Plan, from_dicts, is_image
 from core.export import media_info_any
 from core.timeline import merge_cuts, segment_subs, total_cut
@@ -51,7 +52,7 @@ def pick_file(kind: str) -> str | None:
 
 
 def fmt_dur(t: float) -> str:
-    m, s = divmod(t, 60)
+    m, s = divmod(round(t, 1), 60)                  # 먼저 반올림 (59.96초가 '60.0초'로 보이지 않게)
     return f"{int(m)}분 {s:04.1f}초" if m else f"{s:.1f}초"
 
 
@@ -542,7 +543,7 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
         st.caption("시간은 **원본 영상 기준 초**입니다. `|` = 그 자리에서 줄바꿈, `||` = 그 자리에서 다음 화면으로 나누기. "
                    "문구를 비우거나 행을 지우면 삭제, 표 아래 **+** 로 줄 추가.")
         rows = [{"시작": allsubs[i][0], "끝": allsubs[i][1],
-                 "릴스에서": f"{plan.out_of_orig(allsubs[i][0]):.2f}초",
+                 "릴스에서": f"{plan.view_of_orig(allsubs[i][0]):.2f}초",
                  "자막": allsubs[i][2]} for i in idx]
         edited = st.data_editor(
             rows, hide_index=True, width="stretch", num_rows="dynamic",
@@ -598,19 +599,37 @@ def timeline_figure(plan: Plan, overlays) -> go.Figure:
     for p in plan.pieces:
         ins = p.kind == "insert"
         name = Path(plan.inserts[p.index].file).name if ins else "본편"
-        fig.add_trace(go.Bar(y=[rows["main"]], x=[p.length], base=[p.out_start], orientation="h",
+        fig.add_trace(go.Bar(y=[rows["main"]], x=[plan.view(p.length)], base=[plan.view(p.out_start)], orientation="h",
                              marker_color="#22a06b" if ins else "#9aa4b2", text=name if ins else "",
                              textposition="inside", insidetextanchor="middle", showlegend=False,
                              hovertemplate=f"{name}<br>%{{base:.1f}}초 ~ %{{x:.1f}}초 길이<extra></extra>"))
     for ov in overlays:
         for s, e, _ in plan.overlay_segments(ov):
-            fig.add_trace(go.Bar(y=[rows["ov"]], x=[e - s], base=[s], orientation="h", marker_color="#f59e0b",
+            fig.add_trace(go.Bar(y=[rows["ov"]], x=[plan.view(e - s)], base=[plan.view(s)], orientation="h",
+                                 marker_color="#f59e0b",
                                  text=Path(ov.file).name, textposition="inside", showlegend=False,
                                  hovertemplate=f"{Path(ov.file).name}<br>%{{base:.1f}}초부터 %{{x:.1f}}초<extra></extra>"))
     fig.update_layout(height=150, barmode="overlay", margin=dict(l=10, r=10, t=10, b=30),
-                      xaxis=dict(title="릴스 시간(초)", range=[0, max(plan.length, 1)]),
+                      xaxis=dict(title="릴스 시간(초)", range=[0, max(plan.view_length, 1)]),
                       yaxis=dict(categoryorder="array", categoryarray=[rows["ov"], rows["main"]]))
     return fig
+
+
+SPEEDS = [0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0]
+
+
+def speed_control(clip: dict):
+    """이 릴스 전체 배속. 소리는 음높이를 유지한 채 빨라진다."""
+    cur = float(clip.get("speed", 1.0))
+    if cur not in SPEEDS:
+        cur = 1.0
+    sp = st.select_slider("⏩ 배속 (릴스 전체, 목소리 높이는 그대로)", SPEEDS, value=cur,
+                          format_func=lambda v: f"{v:g}x", key=f"speed_{id(clip)}")
+    if sp != cur:
+        clip["speed"] = sp
+        save()
+        S.pop("preview", None)
+        st.rerun()
 
 
 def media_panel(clip: dict, seg_s: float, seg_e: float):
@@ -618,14 +637,17 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
     st.subheader("영상 편집")
     cuts = pj.all_cuts()
     inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
-    plan = Plan(seg_s, seg_e, cuts, inserts)
+    speed_control(clip)
+    plan = Plan(seg_s, seg_e, cuts, inserts, clip.get("speed", 1.0))
 
     def inside(cs):
         return sum(min(b, seg_e) - max(a, seg_s) for a, b in merge_cuts(tuple(c) for c in cs)
                    if b > seg_s and a < seg_e)
     sil, allc = inside(pj.cuts), inside(cuts)
     st.markdown(f"원본 구간 {seg_e - seg_s:.1f}초 − 무음 컷 {sil:.1f}초 − 직접 삭제 {allc - sil:.1f}초 "
-                f"+ 끼워넣기 {sum(x.length for x in inserts):.1f}초 = **최종 {plan.length:.1f}초**")
+                f"+ 끼워넣기 {sum(x.length for x in inserts):.1f}초"
+                + (f" = {plan.length:.1f}초 ÷ 배속 {plan.speed:g}" if plan.speed != 1 else "")
+                + f" = **최종 {plan.view_length:.1f}초**")
     st.plotly_chart(timeline_figure(plan, overlays), width="stretch", config={"displayModeBar": False})
     st.caption("아래에 입력하는 시간은 모두 **릴스 시간**(미리보기 영상에서 보이는 시간)입니다.")
 
@@ -638,11 +660,11 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
     t1, t2, t3 = st.tabs(["✂️ 구간 삭제", "➕ 끼워넣기", "🎞️ 화면 덮기 (B롤)"])
     with t1:
         c1, c2, c3 = st.columns([1, 1, 1], vertical_alignment="bottom")
-        a = c1.number_input("삭제 시작 (릴스 초)", 0.0, plan.length, 0.0, 0.1, format="%.2f", key=f"mc_a_{k}")
-        b = c2.number_input("삭제 끝 (릴스 초)", 0.0, plan.length, min(1.0, plan.length), 0.1, format="%.2f",
+        a = c1.number_input("삭제 시작 (릴스 초)", 0.0, plan.view_length, 0.0, 0.1, format="%.2f", key=f"mc_a_{k}")
+        b = c2.number_input("삭제 끝 (릴스 초)", 0.0, plan.view_length, min(1.0, plan.view_length), 0.1, format="%.2f",
                             key=f"mc_b_{k}")
         if c3.button("이 구간 삭제", type="primary", width="stretch"):
-            oa, ob = plan.orig_of_out(min(a, b)), plan.orig_of_out(max(a, b))
+            oa, ob = plan.orig_of_view(min(a, b)), plan.orig_of_view(max(a, b))
             if ob - oa < 0.05:
                 st.warning("지울 본편 구간이 없습니다. 끼워넣은 영상은 '끼워넣기' 탭에서 지우세요.")
             else:
@@ -669,7 +691,7 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
         if info:
             img = is_image(path)
             c1, c2, c3, c4 = st.columns(4)
-            pos = c1.number_input("넣을 위치 (릴스 초)", 0.0, plan.length, 0.0, 0.1, format="%.2f", key=f"ins_pos_{k}",
+            pos = c1.number_input("넣을 위치 (릴스 초)", 0.0, plan.view_length, 0.0, 0.1, format="%.2f", key=f"ins_pos_{k}",
                                   help="0 = 맨 앞, 최종 길이 = 맨 뒤")
             if img:
                 src_in = 0.0
@@ -685,14 +707,14 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
                 audio = c4.checkbox("넣은 영상 소리 켜기", info["has_audio"], disabled=not info["has_audio"])
             if st.button("끼워넣기 추가", type="primary"):
                 clip.setdefault("inserts", []).append(
-                    Insert(path, round(plan.orig_of_out(pos), 3), round(length, 3), round(src_in, 3), audio).to_dict())
+                    Insert(path, round(plan.orig_of_view(pos), 3), round(length, 3), round(src_in, 3), audio).to_dict())
                 changed()
         for p in plan.pieces:
             if p.kind != "insert":
                 continue
             x = inserts[p.index]
             r1, r2 = st.columns([4, 1], vertical_alignment="center")
-            r1.write(f"🟩 **{Path(x.file).name}** — 릴스 {p.out_start:.2f}초부터 {x.length:.2f}초"
+            r1.write(f"🟩 **{Path(x.file).name}** — 릴스 {plan.view(p.out_start):.2f}초부터 {plan.view(x.length):.2f}초"
                      + ("" if is_image(x.file) else f" (파일 {x.src_in:.1f}초부터, 소리 {'켬' if x.audio else '끔'})"))
             if r2.button("삭제", key=f"ins_del_{p.index}_{x.at}"):
                 clip["inserts"].pop(p.index)
@@ -710,7 +732,7 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
         if info:
             img = is_image(path)
             c1, c2, c3 = st.columns(3)
-            s = c1.number_input("덮기 시작 (릴스 초)", 0.0, plan.length, 0.0, 0.1, format="%.2f", key=f"ov_s_{k}")
+            s = c1.number_input("덮기 시작 (릴스 초)", 0.0, plan.view_length, 0.0, 0.1, format="%.2f", key=f"ov_s_{k}")
             max_len = 600.0 if img else max(0.1, info["duration"])
             length = c2.number_input("덮을 길이 (초)", 0.1, max_len, min(3.0, max_len), 0.1, key="ov_len")
             src_in = 0.0 if img else c3.number_input(f"파일에서 시작 (초, 전체 {info['duration']:.1f}초)", 0.0,
@@ -718,7 +740,7 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
             if not img and src_in + length > info["duration"] + 0.05:
                 st.caption("⚠️ 파일보다 길게 덮으면 파일이 끝난 뒤에는 본편 화면이 보입니다.")
             if st.button("화면 덮기 추가", type="primary"):
-                oa, ob = plan.orig_of_out(s), plan.orig_of_out(min(plan.length, s + length))
+                oa, ob = plan.orig_of_view(s), plan.orig_of_view(min(plan.view_length, s + length))
                 if ob - oa < 0.05:
                     st.warning("덮을 본편 구간이 없습니다 (끼워넣은 영상 위에는 덮지 않습니다).")
                 else:
@@ -727,7 +749,7 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
                     changed()
         for i, ov in enumerate(overlays):
             segs = plan.overlay_segments(ov)
-            where = ", ".join(f"{a:.2f}~{b:.2f}초" for a, b, _ in segs) or "(현재 구간 밖)"
+            where = ", ".join(f"{plan.view(a):.2f}~{plan.view(b):.2f}초" for a, b, _ in segs) or "(현재 구간 밖)"
             r1, r2 = st.columns([4, 1], vertical_alignment="center")
             r1.write(f"🟧 **{Path(ov.file).name}** — 릴스 {where}")
             if r2.button("삭제", key=f"ov_del_{i}_{ov.start}"):
@@ -769,7 +791,7 @@ def page_edit():
     media_panel(clip, seg_s, seg_e)
     cuts = pj.all_cuts()
     inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
-    plan = Plan(seg_s, seg_e, cuts, inserts)
+    plan = Plan(seg_s, seg_e, cuts, inserts, clip.get("speed", 1.0))
 
     # 영상 옵션
     st.subheader("영상 옵션")
@@ -779,18 +801,23 @@ def page_edit():
                     disabled=aspect != "9:16")
     fps_keep = o3.radio("fps", ["30", "원본 유지"]) == "원본 유지"
     burn = o4.checkbox("자막 입히기", True)
+    hdr_mode = "mobius"
+    if ffmpeg_utils.is_hdr(S.info):
+        hdr_mode = o4.radio("HDR 원본 색 변환", ["mobius", "hable"], help="휴대폰 HDR 영상을 일반 화면용으로 바꿉니다.",
+                            format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get)
 
     subs_t = active_subs()
     in_seg = [x for x in subs_t if x[1] > seg_s and x[0] < seg_e]
     style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
-    opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style)
+    opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
+                         hdr_tonemap=hdr_mode, speed=plan.speed)
     subtitle_editor(sel, seg_s, seg_e, plan)
     subs_t = active_subs()
     extra = dict(inserts=inserts, overlays=overlays)
 
     # 미리보기
     st.subheader("미리보기")
-    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(),
+    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode,
                           clip.get("inserts"), clip.get("overlays")], ensure_ascii=False)
     pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
     prev_path = pj.dir / "preview" / f"{pkey}.mp4"
@@ -807,7 +834,7 @@ def page_edit():
     if S.get("preview") == str(prev_path) and prev_path.exists():
         v1, v2 = st.columns([1, 2])
         v1.video(str(prev_path))
-        events = plan.map_events(segment_subs(subs_t, seg_s, seg_e, cuts))
+        events = [(plan.view(a), plan.view(b), x) for a, b, x in plan.map_events(segment_subs(subs_t, seg_s, seg_e, cuts))]
         if events:
             with v2.expander("릴스 시간 기준 자막", expanded=True):
                 st.dataframe([{"시작": f"{a:.2f}", "끝": f"{b:.2f}", "자막": t} for a, b, t in events],
@@ -818,7 +845,6 @@ def page_edit():
     title = safe_name((h["title"] if h else "구간") + f"_{seg_s:.0f}-{seg_e:.0f}")
     out = pj.dir / "exports" / f"{title}.mp4"
     st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)")
-    st.checkbox("캡컷 프로젝트도 만들기 (Phase 6 예정)", False, disabled=True)
     if st.button("mp4 + SRT 내보내기", type="primary"):
         bar = st.progress(0.0, "내보내는 중…")
         try:
@@ -833,6 +859,29 @@ def page_edit():
     if S.get("last_export") and Path(S.last_export).exists():
         if st.button("내보낸 폴더 열기"):
             os.startfile(Path(S.last_export).parent)
+
+    capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra)
+
+
+def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra):
+    """캡컷 프로젝트(초안) 만들기 — 타임라인 그대로 옮겨 캡컷에서 계속 편집."""
+    st.subheader("캡컷 프로젝트로 보내기")
+    st.caption("무음 컷·직접 삭제·끼워넣기·화면 덮기·배속을 캡컷 타임라인 그대로 만들고, 자막은 캡컷 텍스트로 넣습니다 "
+               "(캡컷에서 바로 고칠 수 있음). 자막 폰트는 캡컷 기본 폰트로 들어가며 크기·위치는 비슷하게 맞춥니다.")
+    default = default_draft_dir()
+    S.setdefault("capcut_dir", str(default) if default else "")
+    st.text_input("캡컷 초안 폴더", key="capcut_dir",
+                  help="캡컷 → 설정 → 초안 위치. 보통 %LOCALAPPDATA%/CapCut/User Data/Projects/com.lveditor.draft")
+    name = st.text_input("캡컷 프로젝트 이름", title, key=f"capcut_name_{title}")
+    if st.button("캡컷 프로젝트 만들기"):
+        try:
+            with st.spinner("캡컷 프로젝트 만드는 중…"):
+                r = export_capcut(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, name.strip() or title, opts,
+                                  draft_dir=Path(S.capcut_dir.strip().strip('"')), **extra)
+            st.success(f"캡컷 프로젝트 '{r['name']}'를 만들었습니다 (영상 {r['video']}개, 덮기 {r['overlay']}개, "
+                       f"자막 {r['text']}개). 캡컷이 켜져 있으면 껐다가 다시 열어야 목록에 보입니다.")
+        except CapCutError as e:
+            st.error(str(e))
 
 
 {PAGES[0]: page_silence, PAGES[1]: page_highlights, PAGES[2]: page_edit}[S.page]()
