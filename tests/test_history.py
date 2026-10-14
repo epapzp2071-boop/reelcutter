@@ -100,3 +100,27 @@ def test_cache_usage_and_clear(tmp_path):
     assert len(list((d / "exports").iterdir())) == 2 and (d / "project.json").exists()
     assert (d / "loudness.npy").exists()                              # 고르지 않은 종류는 그대로
     assert cache.human(1536) == "1.5 KB"
+
+
+def test_reel_name_and_output_path(tmp_path):
+    d = make_project(tmp_path)
+    clip = {"id": "h7", "title": "수능 끝나면", "thumbnail": {"text": "게임을 *끊는* 진짜 이유|알고 계셨나요?"}}
+    assert history.reel_name(clip, 1090, 1127) == "게임을 끊는 진짜 이유 알고 계셨나요_"   # ? 는 파일 이름에 못 씀
+    assert history.reel_name({"title": "수능 끝나면"}, 1090.2, 1127.4) == "수능 끝나면_1090-1127"   # 제목 없으면 예전 방식
+    p1 = history.output_path(d, "제목", "h7", 1090, 1127)
+    assert p1 == d / "exports" / "제목" / "제목.mp4"
+    # 썸네일만 먼저 저장해 둔 폴더는 그 릴스 것
+    p1.parent.mkdir(parents=True)
+    thumb = history.thumbnail_path(p1)
+    thumb.write_bytes(b"x")
+    assert thumb.name == "제목_썸네일.jpg"
+    assert history.output_path(d, "제목", "h7", 1090, 1127, own_files=[str(thumb)]) == p1
+    assert history.output_path(d, "제목", "h7", 1090, 1127).name == "제목 (2).mp4"      # 남의 썸네일이면 비켜감
+    p1.write_bytes(b"x")
+    history.record(d, kind="mp4", clip_id="h7", clip=clip, seg_s=1090, seg_e=1127, title="제목",
+                   options={}, style={}, mp4=p1)
+    # 같은 릴스(구간 조금 조정)를 다시 내보내면 같은 파일, 같은 후보의 다른 구간·다른 후보는 (2)
+    assert history.output_path(d, "제목", "h7", 1091, 1128) == p1
+    p2 = history.output_path(d, "제목", "h7", 1247, 1289)
+    assert p2 == d / "exports" / "제목 (2)" / "제목 (2).mp4"
+    assert history.output_path(d, "제목", "h1", 1090, 1127) == p2

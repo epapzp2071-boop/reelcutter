@@ -1257,7 +1257,7 @@ def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
     return new
 
 
-def thumbnail_panel(clip: dict, plan: Plan, sel: str, title: str, opts: ExportOptions, seg_s: float):
+def thumbnail_panel(clip: dict, plan: Plan, sel: str, opts: ExportOptions, seg_s: float, seg_e: float):
     """썸네일(커버): 영상 장면 또는 사진 + 큰 제목. `*강조*`, `|` 줄바꿈."""
     st.subheader("썸네일")
     th = Thumbnail.from_dict(clip.get("thumbnail"), current_style())
@@ -1302,7 +1302,7 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, title: str, opts: ExportOp
                                      "size": size, "max_chars": max_chars, "position": position, "color": color,
                                      "outline_color": ocolor, "outline": outline, "bold": bold, "box": False})
     new = Thumbnail(text=text.replace("\n", "|"), source=source, t=round(t, 2), image=image, highlight=highlight,
-                    darken=darken, style=style.to_dict())
+                    darken=darken, style=style.to_dict(), saved=th.saved)
     if new.to_dict() != th.to_dict():
         clip["thumbnail"] = new.to_dict()
         save()
@@ -1324,11 +1324,23 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, title: str, opts: ExportOp
             st.image(str(png), caption="썸네일 미리보기", width=260)
         elif not ok:
             st.info("사진을 고르세요.")
-        out = pj.dir / "exports" / f"{title}_썸네일.jpg"
+        # 저장 이름 = 썸네일 제목 (영상·자막도 같은 이름 폴더에 저장됨)
+        name = history.reel_name({**clip, "thumbnail": new.to_dict()}, seg_s, seg_e)
+        mp4 = history.output_path(pj.dir, name, sel, seg_s, seg_e, own_files=[th.saved])
+        out = history.thumbnail_path(mp4)
+        st.caption(f"저장 이름: **{mp4.stem}**" + (" (같은 제목의 다른 릴스가 있어 번호를 붙임)" if mp4.stem != name else "")
+                   + ("" if new.text.strip() else " — 제목을 쓰면 그 제목으로 저장됩니다"))
         if st.button("썸네일 저장", type="primary", width="stretch", disabled=not ok):
             try:
                 render_thumbnail(out, new, o, Path(pj.source_video), src_t)
-                st.success(f"저장: {out.name}")
+                old = th.saved
+                clip.setdefault("thumbnail", new.to_dict())["saved"] = str(out)
+                for x in clip.get("inserts") or []:     # 맨 앞에 넣은 썸네일도 새 파일로
+                    if old and Path(x["file"]) == Path(old):
+                        x["file"] = str(out)
+                save()
+                S.pop("preview", None)
+                st.success(f"저장: {out.parent.name}/{out.name}")
             except FFmpegError as e:
                 show_ffmpeg_error(e)
         if out.exists():
@@ -1348,6 +1360,30 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, title: str, opts: ExportOp
                 save()
                 S.pop("preview", None)
                 st.rerun()
+
+
+def copy_as_candidate(sel, seg_s, seg_e):
+    """지금 구간·설정을 별도 후보로 복사해 선택한다 (같은 후보를 여러 구간에 쓰며 설정이 섞이지 않게)."""
+    src = next((x for x in pj.highlights if x["id"] == sel), None) or pj.custom_clip
+    new = json.loads(json.dumps(src))
+    used = {x["id"] for x in pj.highlights}
+    n = 1
+    while f"c{n}" in used:
+        n += 1
+    title = (src.get("title") or "직접 지정") + f" ({short_time(seg_s)}~)"
+    new.update(id=f"c{n}", title=title, start=round(seg_s, 3), end=round(seg_e, 3))
+    for k in ("hook", "story", "reason"):
+        new.setdefault(k, "")
+    new.setdefault("score", 0)
+    if (new.get("thumbnail") or {}).get("saved"):
+        new["thumbnail"]["saved"] = ""                 # 썸네일 파일은 새로 저장 (이전 릴스 것을 덮지 않게)
+        old = src["thumbnail"]["saved"]
+        new["inserts"] = [x for x in new.get("inserts", []) if Path(x["file"]) != Path(old)]
+    pj.highlights.append(new)
+    save()
+    S.selected_hl = new["id"]
+    S.pop("preview", None)
+    S.copy_msg = f"'{title}' 후보로 복사했습니다. 썸네일은 이 릴스용으로 다시 저장하세요."
 
 
 def page_edit():
@@ -1377,6 +1413,12 @@ def page_edit():
             h["start"], h["end"] = round(seg_s, 3), round(seg_e, 3)
             save()
 
+    st.button("이 구간을 새 후보로 복사", on_click=copy_as_candidate, args=(sel, seg_s, seg_e),
+              help="같은 후보로 구간을 바꿔 릴스를 여러 개 만들면 썸네일·엔딩·끼워넣기 설정을 함께 쓰게 됩니다. "
+                   "새 후보로 복사하면 지금 설정을 가진 별도의 릴스가 되어 서로 영향을 주지 않습니다.")
+
+    if S.get("copy_msg"):
+        st.success(S.pop("copy_msg"))
     clip = h if h else pj.custom_clip
     if not h and (clip.get("start"), clip.get("end")) != (seg_s, seg_e):
         clip["start"], clip["end"] = round(seg_s, 3), round(seg_e, 3)
@@ -1410,9 +1452,13 @@ def page_edit():
                          hdr_tonemap=hdr_mode, speed=plan.speed)
     subtitle_editor(sel, seg_s, seg_e, plan)
     subs_t = active_subs()
-    title = history.clip_title(h, seg_s, seg_e)
     ending = ending_panel(clip, plan, sel)
-    thumbnail_panel(clip, plan, sel, title, opts, seg_s)
+    thumbnail_panel(clip, plan, sel, opts, seg_s, seg_e)
+    # 결과물 이름 = 썸네일 제목. 다른 릴스가 같은 이름을 쓰고 있으면 '(2)'를 붙여 덮어쓰지 않는다
+    base_name = history.reel_name(clip, seg_s, seg_e)
+    out = history.output_path(pj.dir, base_name, sel, seg_s, seg_e,
+                              own_files=[(clip.get("thumbnail") or {}).get("saved")])
+    title = out.stem
     extra = dict(inserts=inserts, overlays=overlays, ending=ending)
 
     # 미리보기
@@ -1442,8 +1488,8 @@ def page_edit():
 
     # 내보내기
     st.subheader("내보내기")
-    out = pj.dir / "exports" / f"{title}.mp4"
-    st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)")
+    st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)"
+               + (f" — '{base_name}' 이름은 다른 릴스가 쓰고 있어 번호를 붙였습니다." if title != base_name else ""))
     if st.button("mp4 + SRT 내보내기", type="primary"):
         bar = st.progress(0.0, "내보내는 중…")
         try:
@@ -1452,7 +1498,7 @@ def page_edit():
             bar.empty()
             st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초) — ④ 제작 기록에 남겼습니다.")
             S.last_export = str(res["mp4"])
-            thumb = out.with_name(f"{title}_썸네일.jpg")
+            thumb = history.thumbnail_path(out)
             history.record(pj.dir, kind="mp4", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
                            options=opt_state, style=style.to_dict(), mp4=res["mp4"], srt=res["srt"],
                            thumbnail=thumb if thumb.exists() else None, duration=res["duration"])

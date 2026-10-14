@@ -30,6 +30,7 @@ class Thumbnail:
     highlight: str = "#FFE400"         # *강조* 글자색
     darken: float = 0.25               # 배경 어둡게 (0~0.7), 글자가 잘 보이게
     style: dict = field(default_factory=lambda: default_title_style().to_dict())
+    saved: str = ""                    # 마지막으로 저장한 썸네일 파일 (이름이 바뀌어도 '맨 앞에 넣기'를 따라 옮김)
 
     def to_dict(self):
         return asdict(self)
