@@ -34,6 +34,29 @@ S = st.session_state
 PAGES = ["① 무음 컷", "② 릴스 추천", "③ 편집·내보내기"]
 
 
+def stale_modules() -> list[str]:
+    """실행 중에 core/ 코드 파일이 바뀌었는데 메모리에는 예전 코드가 남아 있는 모듈.
+    (예전 코드로 내보내면 고친 문제가 그대로 나온다 → 다시 켜도록 알린다)"""
+    now, out = time.time(), []
+    for name, m in list(sys.modules.items()):
+        f = getattr(m, "__file__", None)
+        if not f or not (name == "core" or name.startswith("core.")):
+            continue
+        if not hasattr(m, "_rc_loaded"):
+            m._rc_loaded = now
+        try:
+            if Path(f).stat().st_mtime > m._rc_loaded:
+                out.append(name)
+        except OSError:
+            pass
+    return out
+
+
+if stale_modules():
+    st.warning("⚠️ 프로그램 코드가 업데이트되었습니다. 실행 창(검은 창)을 닫고 **run.bat으로 다시 켜야** 고친 내용이 적용됩니다. "
+               "이대로 내보내면 예전 방식으로 만들어질 수 있습니다.")
+
+
 # ── 공통 도우미 ───────────────────────────────────────────────────
 
 def pick_file(kind: str) -> str | None:
