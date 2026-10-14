@@ -20,7 +20,7 @@ from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project
 from core.project import load_default_style, same_file, save_default_style
 from core.style import SubtitleStyle, list_fonts, read_font_faces
-from core.subtitles import Sub, SubtitleError, fmt_time, read_srt
+from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
 from core.export import clip_subs, media_info_any
@@ -859,7 +859,25 @@ def _sub_picked():
         S.sub_play_req = S.get("sub_play_req", 0) + 1
 
 
-def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
+def subtitle_frames(s: float, e: float, text: str, opts: ExportOptions) -> list[tuple]:
+    """자막 하나가 영상에서 보이는 모습: 화면 나눔(글자 수·줄 수·||)대로 나눈 조각마다 그 시점 장면 한 장.
+    인코딩 없이 그림 한 장씩(약 0.5초), 같은 내용은 style_preview 폴더에 남겨 다시 쓴다."""
+    style = opts.style
+    o = ExportOptions(aspect=opts.aspect, fill=opts.fill, style=style, hdr_tonemap=opts.hdr_tonemap,
+                      width=540, height=960)
+    out = []
+    for c in split_for_reels([(s, e, text)], style.max_chars, style.max_lines):
+        t = round((c.start + c.end) / 2, 2)
+        key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, style.to_dict()],
+                                     ensure_ascii=False).encode()).hexdigest()[:12]
+        png = pj.dir / "style_preview" / f"{key}.png"
+        if not png.exists():
+            render_style_frame(Path(pj.source_video), t, c.text, png, o)
+        out.append((c, png))
+    return out
+
+
+def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
     """자막 한 줄씩 듣고 고치기: 왼쪽 목록에서 고르고, 오른쪽에서 듣기·문구·시간·나누기·합치기·추가·삭제."""
     allsubs = active_subs()
     idx = _seg_index(allsubs, seg_s, seg_e)
@@ -873,7 +891,7 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
         pick = f"sub_pick_{sel}"
         if S.get(pick, 0) >= len(seg):
             S[pick] = len(seg) - 1
-        left, right = st.columns([2, 3])
+        left, right, look = st.columns([2, 3, 1.5])
         with left:
             st.caption("자막을 누르면 오른쪽에서 듣고 고칠 수 있습니다. 시간은 **릴스 기준**.")
             with st.container(height=420):
@@ -936,6 +954,19 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
             d2.button("➕ 바로 뒤에 새 자막", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add", seg[j]), width="stretch",
                       help="이 자막 끝에서 다음 자막 전까지(최대 2초)에 새 자막을 넣습니다.")
             d3.button("🗑 이 자막 삭제", on_click=_sub_apply, args=(sel, seg_s, seg_e, "delete", seg[j]), width="stretch")
+        with look:                                      # 고른 자막이 영상에서 어떻게 보이는지 (지금 스타일 그대로)
+            try:
+                with st.spinner("자막 모양 그리는 중…"):
+                    frames = subtitle_frames(s, e, text, opts)
+                for n, (c, png) in enumerate(frames, 1):
+                    st.image(str(png), width="stretch",
+                             caption=f"화면 {n}/{len(frames)} · 릴스 {plan.view_of_orig(c.start):.1f}초" if len(frames) > 1
+                             else "자막 모양 미리보기")
+                if len(frames) > 1:
+                    st.caption("글자 수·줄 수 설정 때문에 화면이 나뉘어 나옵니다. 한 화면에 보이게 하려면 나누기나 스타일의 "
+                               "'한 줄 최대 글자 수'를 조정하세요.")
+            except FFmpegError as err:
+                show_ffmpeg_error(err)
 
     with st.expander("표로 한꺼번에 고치기 · 원본 SRT로 되돌리기"):
         subtitle_table(sel, seg_s, seg_e, plan, allsubs, idx)
@@ -1492,7 +1523,7 @@ def page_edit():
     style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
     opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
                          hdr_tonemap=hdr_mode, speed=plan.speed)
-    subtitle_editor(sel, seg_s, seg_e, plan)
+    subtitle_editor(sel, seg_s, seg_e, plan, opts)
     subs_t = active_subs()
     ending = ending_panel(clip, plan, sel)
     thumbnail_panel(clip, plan, sel, opts, seg_s, seg_e)
