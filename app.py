@@ -761,12 +761,15 @@ def _seg_index(allsubs, seg_s, seg_e):
     return [i for i, x in enumerate(allsubs) if x[1] > seg_s and x[0] < seg_e]
 
 
-def _sub_apply(sel, seg_s, seg_e, op, *args):
-    """버튼 콜백: 선택한 자막에 편집 op를 적용하고, 결과 자막으로 선택을 옮긴다."""
+def _sub_apply(sel, seg_s, seg_e, op, target, *args):
+    """편집 콜백. target = 화면을 그릴 때 고르고 있던 자막 (s, e, text).
+    문구·시간 칸은 다른 자막을 누르는 순간 저장되는데, 그때는 선택이 이미 새 자막으로 바뀐 뒤다.
+    그래서 '지금 선택'이 아니라 target을 찾아 고치고, 선택은 사용자가 새로 누른 자막에 그대로 둔다."""
     allsubs = active_subs()
+    pick = f"sub_pick_{sel}"
     idx = _seg_index(allsubs, seg_s, seg_e)
-    j = min(S.get(f"sub_pick_{sel}", 0), max(0, len(idx) - 1))
-    i = idx[j] if idx else None
+    now = allsubs[idx[S.get(pick, 0)]] if idx and S.get(pick, 0) < len(idx) else None   # 지금 고른 자막
+    i = next((k for k, x in enumerate(allsubs) if tuple(x) == tuple(target)), None) if target else None
     if op == "add_first":
         new_all, focus = sub_edit.insert_after(allsubs, None, at=args[0])
     elif i is None:
@@ -788,6 +791,8 @@ def _sub_apply(sel, seg_s, seg_e, op, *args):
     save()
     S.sub_ver = S.get("sub_ver", 0) + 1
     S.pop("preview", None)
+    if op in ("text", "time") and now is not None and tuple(now) != tuple(target):
+        focus = now                                     # 다른 자막으로 옮겨 가며 저장된 경우: 새로 고른 자막 유지
     if focus is not None:                               # 선택을 바뀐 자막으로 (정렬 후 위치)
         seg = [x for x in active_subs() if x[1] > seg_s and x[0] < seg_e]
         k = min(range(len(seg)), key=lambda q: (seg[q][2] != focus[2], abs(seg[q][0] - focus[0])), default=0)
@@ -821,7 +826,7 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
     ver = S.get("sub_ver", 0)
     if not seg:
         st.info("이 구간에 자막이 없습니다.")
-        st.button("➕ 구간 맨 앞에 자막 추가", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add_first", seg_s))
+        st.button("➕ 구간 맨 앞에 자막 추가", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add_first", None, seg_s))
     else:
         pick = f"sub_pick_{sel}"
         if S.get(pick, 0) >= len(seg):
@@ -860,14 +865,14 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
             if S.pop("sub_focus_text", False):
                 st.info("새 자막을 넣었습니다. 아래 문구를 고치세요.")
             tk = f"sub_txt_{sel}_{i}_{ver}"
-            st.text_area("문구", text, key=tk, height=80, on_change=_sub_apply, args=(sel, seg_s, seg_e, "text", tk),
+            st.text_area("문구", text, key=tk, height=80, on_change=_sub_apply, args=(sel, seg_s, seg_e, "text", seg[j], tk),
                          help="`|` = 줄바꿈, `||` = 다음 화면으로. 문구를 모두 지우면 이 자막이 삭제됩니다.")
             sk, ek = f"sub_s_{sel}_{i}_{ver}", f"sub_e_{sel}_{i}_{ver}"
             c1, c2 = st.columns(2)
             c1.number_input("시작 (원본 초)", 0.0, None, float(s), 0.05, format="%.2f", key=sk,
-                            on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", sk, ek))
+                            on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", seg[j], sk, ek))
             c2.number_input("끝 (원본 초)", 0.0, None, float(e), 0.05, format="%.2f", key=ek,
-                            on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", sk, ek))
+                            on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", seg[j], sk, ek))
             if S.get("sub_msg"):
                 st.warning(S.pop("sub_msg"))
 
@@ -879,16 +884,16 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan):
                                  label_visibility="collapsed",
                                  format_func=lambda k: f"{' '.join(words[:k])[-14:]}  ✂  {' '.join(words[k:])[:14]}")
                 b1, b2 = st.columns(2)
-                b1.button("두 자막으로 나누기", on_click=_sub_apply, args=(sel, seg_s, seg_e, "split", kk), width="stretch",
+                b1.button("두 자막으로 나누기", on_click=_sub_apply, args=(sel, seg_s, seg_e, "split", seg[j], kk), width="stretch",
                           help="앞뒤가 따로 나오는 두 자막이 됩니다. 시간은 글자 수만큼 나눕니다.")
-                b2.button("같은 화면에서 줄바꿈", on_click=_sub_apply, args=(sel, seg_s, seg_e, "line", kk), width="stretch",
+                b2.button("같은 화면에서 줄바꿈", on_click=_sub_apply, args=(sel, seg_s, seg_e, "line", seg[j], kk), width="stretch",
                           help="한 자막 안에서 두 줄로 보이게 합니다.")
             d1, d2, d3 = st.columns(3)
-            d1.button("⤵ 다음 자막과 합치기", on_click=_sub_apply, args=(sel, seg_s, seg_e, "merge"),
+            d1.button("⤵ 다음 자막과 합치기", on_click=_sub_apply, args=(sel, seg_s, seg_e, "merge", seg[j]),
                       disabled=i + 1 >= len(allsubs), width="stretch")
-            d2.button("➕ 바로 뒤에 새 자막", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add"), width="stretch",
+            d2.button("➕ 바로 뒤에 새 자막", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add", seg[j]), width="stretch",
                       help="이 자막 끝에서 다음 자막 전까지(최대 2초)에 새 자막을 넣습니다.")
-            d3.button("🗑 이 자막 삭제", on_click=_sub_apply, args=(sel, seg_s, seg_e, "delete"), width="stretch")
+            d3.button("🗑 이 자막 삭제", on_click=_sub_apply, args=(sel, seg_s, seg_e, "delete", seg[j]), width="stretch")
 
     with st.expander("표로 한꺼번에 고치기 · 원본 SRT로 되돌리기"):
         subtitle_table(sel, seg_s, seg_e, plan, allsubs, idx)
