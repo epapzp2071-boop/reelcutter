@@ -6,17 +6,18 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-from core import ffmpeg_utils, highlights, silence, waveform
+from core import cache, ffmpeg_utils, highlights, history, silence, waveform
 from core.export import ExportOptions, export_clip, preview_options, render_style_frame
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
-from core.project import Project, safe_name
+from core.project import Project
 from core.project import load_default_style, same_file, save_default_style
 from core.style import SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt
@@ -31,7 +32,7 @@ load_dotenv(ROOT / ".env")
 
 st.set_page_config(page_title="ReelCutter", page_icon="✂️", layout="wide")
 S = st.session_state
-PAGES = ["① 무음 컷", "② 릴스 추천", "③ 편집·내보내기"]
+PAGES = ["① 무음 컷", "② 릴스 추천", "③ 편집·내보내기", "④ 제작 기록 · 정리"]
 
 
 def stale_modules() -> list[str]:
@@ -230,6 +231,196 @@ except FFmpegError as e:
     st.stop()
 
 
+# ── ④ 제작 기록 · 정리 (영상을 불러오지 않아도 볼 수 있음) ─────────────
+
+OPT_DEFAULTS = {"opt_aspect": "9:16", "opt_fill": "crop", "opt_fps": "30", "opt_burn": True, "opt_hdr": "mobius"}
+CLIP_WIDGET_PREFIXES = ("s_", "e_", "end_", "th_", "speed_", "sub_editor_", "sty_sample_", "capcut_name_")
+
+
+def _project_json(d: Path) -> dict:
+    try:
+        return json.loads((d / "project.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _current_clip(data: dict, clip_id: str) -> dict | None:
+    if clip_id == history.CUSTOM:
+        return data.get("custom_clip") or None
+    return next((h for h in data.get("highlights", []) if h.get("id") == clip_id), None)
+
+
+def open_from_history(project_dir: str, entry: dict, restore: bool):
+    """기록의 릴스를 ③ 편집 화면에서 연다. restore=True면 기록 당시 설정(릴스 설정·자막 스타일·영상 옵션)으로 되돌린다.
+    버튼 콜백 (위젯이 그려지기 전이라 입력칸·선택 값을 바꿀 수 있다)."""
+    d = Path(project_dir)
+    if not (project() and project().dir.resolve() == d.resolve()):
+        src = _project_json(d).get("source_video", "")
+        S.video_path, S.srt_path = src, ""
+        load_project()
+        if not (project() and project().dir.resolve() == d.resolve()):
+            S.hist_msg = ("error", f"원본 영상을 열 수 없습니다: {src}\n\n원본 위치가 바뀌었다면 왼쪽에서 그 영상을 직접 불러온 뒤 다시 누르세요.")
+            return
+    p, cid = project(), entry["clip_id"]
+    if restore:
+        snap = json.loads(json.dumps(entry["clip"]))
+        if cid == history.CUSTOM:
+            p.custom_clip = snap
+        else:
+            snap["id"] = cid
+            idx = next((i for i, h in enumerate(p.highlights) if h.get("id") == cid), None)
+            if idx is None:
+                p.highlights.append(snap)
+            else:
+                p.highlights[idx] = snap
+        if entry.get("style"):
+            p.subtitle_style = json.loads(json.dumps(entry["style"]))
+            for k in [k for k in S if isinstance(k, str) and k.startswith("sty_")]:
+                del S[k]                                 # 스타일 화면이 저장된 값(되살린 스타일)으로 다시 채운다
+        for k, v in (entry.get("options") or {}).items():
+            if k in OPT_DEFAULTS:
+                S[k] = v
+        p.save()
+    elif _current_clip({"highlights": p.highlights, "custom_clip": p.custom_clip}, cid) is None:
+        S.hist_msg = ("error", "이 릴스는 지금 프로젝트에 없습니다 (추천을 다시 받아 바뀌었을 수 있음). "
+                               "'기록 당시 설정으로 열기'를 누르세요.")
+        return
+    for k in [k for k in S if isinstance(k, str) and k.startswith(CLIP_WIDGET_PREFIXES)]:
+        del S[k]                                         # 예전 입력칸 값이 남아 되살린 설정을 덮지 않게
+    # 그 영상을 만든 구간으로 연다 (내보낼 때 시작·끝을 조정하고 후보에 저장하지 않았을 수 있음).
+    # 예전 파일에서 찾은 기록은 파일 이름의 초 단위 숫자라 1초 이내 차이는 저장된 값을 쓴다.
+    c = _current_clip({"highlights": p.highlights, "custom_clip": p.custom_clip}, cid) or {}
+    s0, e0 = entry["seg"]
+    tol = 1.0 if entry.get("auto") else 0.001
+    if e0 > s0 and (abs(c.get("start", -1) - s0) >= tol or abs(c.get("end", -1) - e0) >= tol):
+        S[f"s_{cid}"], S[f"e_{cid}"] = float(s0), float(e0)
+    S.pop("preview", None)
+    S.selected_hl = cid
+    S.page = PAGES[2]
+
+
+def delete_record(project_dir: str, entry_id: str):
+    history.remove(Path(project_dir), entry_id)
+    S.hist_msg = ("ok", "기록을 지웠습니다 (영상 파일은 그대로 있습니다).")
+
+
+def clip_summary(clip: dict) -> str:
+    bits = []
+    if clip.get("speed", 1.0) != 1.0:
+        bits.append(f"배속 {clip['speed']:g}x")
+    if clip.get("inserts"):
+        bits.append(f"끼워넣기 {len(clip['inserts'])}")
+    if clip.get("overlays"):
+        bits.append(f"덮기 {len(clip['overlays'])}")
+    if (clip.get("ending") or {}).get("enabled"):
+        bits.append("엔딩 멘트")
+    if (clip.get("thumbnail") or {}).get("text"):
+        bits.append("썸네일")
+    return " · ".join(bits)
+
+
+def history_list():
+    if not S.get("hist_backfilled"):                    # 기록 기능 이전에 내보낸 영상도 목록에 넣는다 (한 번만)
+        for d in [x for x in history.WORKSPACE.iterdir() if (x / "project.json").is_file()] \
+                if history.WORKSPACE.is_dir() else []:
+            history.backfill(d)
+        S.hist_backfilled = True
+    if S.get("hist_msg"):
+        kind, msg = S.pop("hist_msg")
+        (st.success if kind == "ok" else st.error)(msg)
+    entries = history.all_entries()
+    if not entries:
+        st.info("아직 내보낸 릴스가 없습니다. ③ 편집·내보내기에서 mp4를 내보내거나 캡컷 프로젝트를 만들면 여기에 남습니다.")
+        return
+    datas = {d: _project_json(d) for d in {d for d, _ in entries}}
+    names = sorted({Path(datas[d].get("source_video", d.name)).name for d in datas})
+    f1, f2 = st.columns([1, 2])
+    pick = f1.selectbox("원본 영상", ["전체"] + names)
+    q = f2.text_input("제목 검색", placeholder="예: 운동장")
+    shown = [(d, e) for d, e in entries
+             if (pick == "전체" or Path(datas[d].get("source_video", d.name)).name == pick)
+             and q.strip().lower() in e.get("title", "").lower()]
+    st.caption(f"{len(shown)}개 · 최신순. **편집 열기** = 지금 저장된 설정으로, **기록 당시 설정으로 열기** = 이 영상을 만들 때 설정으로 되돌려서 엽니다.")
+    for d, e in shown[:50]:
+        mp4 = history.find_file(e.get("mp4"), d)          # 하위 폴더로 옮겼어도 찾는다
+        thumb = history.find_file(e.get("thumbnail"), d)
+        cur = _current_clip(datas[d], e.get("clip_id", ""))
+        with st.container(border=True):
+            c0, c1, c2 = st.columns([1, 5, 3], vertical_alignment="center")
+            if thumb and thumb.exists():
+                c0.image(str(thumb), width=70)
+            else:
+                c0.markdown("### " + ("🎬" if e["kind"] == "mp4" else "✂️"))
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(e.get("created", 0)))
+            kind = "mp4" if e["kind"] == "mp4" else f"캡컷 초안 '{e.get('draft')}'"
+            c1.markdown(f"**{e['title']}**  \n{when} · {kind}"
+                        + (f" · {e['duration']:.1f}초" if e.get("duration") else "")
+                        + f" · 원본 `{Path(datas[d].get('source_video', '?')).name}`"
+                        + (f" {short_time(e['seg'][0])}~{short_time(e['seg'][1])}" if e["seg"][1] > e["seg"][0] else ""))
+            notes = [x for x in [clip_summary(e.get("clip") or {})] if x]
+            if e.get("auto"):
+                notes.append("기록 기능 이전에 만든 파일 (설정은 그 뒤 저장된 값)")
+            if cur is not None and e.get("clip") and cur != e["clip"]:
+                notes.append("⚠️ 만든 뒤 설정이 바뀜")
+            if e["kind"] == "mp4" and not (mp4 and mp4.exists()):
+                notes.append("❌ 영상 파일 없음")
+            if notes:
+                c1.caption(" · ".join(notes))
+            can_open = bool(e.get("clip_id")) and bool(e.get("clip"))
+            b1, b2 = c2.columns(2)
+            b1.button("편집 열기", key=f"h_open_{e['id']}", width="stretch", disabled=not can_open or cur is None,
+                      on_click=open_from_history, args=(str(d), e, False))
+            b2.button("기록 당시 설정으로 열기", key=f"h_restore_{e['id']}", width="stretch", disabled=not can_open,
+                      on_click=open_from_history, args=(str(d), e, True),
+                      help="끼워넣기·덮기·배속·엔딩·썸네일·자막 스타일·영상 옵션을 이 영상을 만들 때로 되돌립니다. "
+                           "컷과 자막 문구는 프로젝트 공통이라 지금 값을 씁니다.")
+            b3, b4, b5 = c2.columns(3)
+            if mp4 and mp4.exists():
+                if b3.button("▶ 재생", key=f"h_play_{e['id']}", width="stretch"):
+                    S.hist_play = None if S.get("hist_play") == e["id"] else e["id"]
+                if b4.button("폴더", key=f"h_dir_{e['id']}", width="stretch"):
+                    os.startfile(mp4.parent)
+            b5.button("기록 삭제", key=f"h_del_{e['id']}", width="stretch", on_click=delete_record, args=(str(d), e["id"]))
+            if S.get("hist_play") == e["id"] and mp4 and mp4.exists():
+                st.video(str(mp4), width=320)
+    if len(shown) > 50:
+        st.caption(f"최근 50개만 보여줍니다 (전체 {len(shown)}개). 검색으로 좁혀 보세요.")
+
+
+def cache_panel():
+    st.caption("다시 만들 수 있는 파일만 지웁니다. **내보낸 영상·SRT·썸네일, 작업 기록(project.json), 제작 기록, "
+               "엔딩에 쓰는 녹음은 지우지 않습니다.**")
+    with st.spinner("용량 계산 중…"):
+        u = cache.usage()
+    total = 0
+    for k in cache.KINDS:
+        n, size = u[k.key]
+        total += size
+        st.checkbox(f"{k.label} — {n}개, {cache.human(size)}", value=k.default and n > 0, key=f"cache_{k.key}",
+                    help=k.help, disabled=n == 0)
+    n, size = u["exports"]
+    st.caption(f"참고: 내보낸 결과물(exports) {n}개, {cache.human(size)} — 여기서는 지우지 않습니다. "
+               "필요 없는 영상은 '④ 제작 기록'의 폴더 버튼으로 열어 직접 지우세요.")
+    picked = [k.key for k in cache.KINDS if S.get(f"cache_{k.key}") and u[k.key][0]]
+    size = sum(u[k][1] for k in picked)
+    if st.button(f"선택한 캐시 지우기 ({cache.human(size)})", type="primary", disabled=not picked):
+        cnt, freed = cache.clear(picked)
+        S.pop("preview", None)
+        S.cache_msg = f"{cnt}개, {cache.human(freed)}를 지웠습니다."
+        st.rerun()
+    if S.get("cache_msg"):
+        st.success(S.pop("cache_msg"))
+
+
+def page_history():
+    st.header("④ 제작 기록 · 정리")
+    t1, t2 = st.tabs(["🎬 제작 기록", "🧹 캐시 정리"])
+    with t1:
+        history_list()
+    with t2:
+        cache_panel()
+
+
 # ── 사이드바: 파일 선택 ───────────────────────────────────────────
 
 with st.sidebar:
@@ -255,6 +446,10 @@ with st.sidebar:
     st.divider()
     S.setdefault("page", PAGES[0])
     st.radio("단계", PAGES, key="page")
+
+if S.page == PAGES[3]:
+    page_history()
+    st.stop()
 
 if not project():
     st.info("왼쪽에서 원본 영상(과 브루 SRT)을 고르고 **불러오기**를 누르세요.")
@@ -535,7 +730,7 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         sample = st.text_input("미리보기 문구", first[2] if first else "자막 미리보기 문구입니다",
                                key=f"sty_sample_{seg_s}_{seg_e}", help="`|` 줄바꿈")
         t = (first[0] + first[1]) / 2 if first else seg_s + 0.5
-        o = ExportOptions(aspect=aspect, fill=fill, style=style)
+        o = ExportOptions(aspect=aspect, fill=fill, style=style, width=540, height=960)   # 작게 보여주므로 절반 해상도
         key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict()],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.dir / "style_preview" / f"{key}.png"
@@ -975,6 +1170,7 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, title: str, opts: ExportOp
 
     with right:
         o = ExportOptions(aspect=opts.aspect, fill=opts.fill, hdr_tonemap=opts.hdr_tonemap)
+        o_prev = replace(o, width=540, height=960)            # 미리보기는 절반 해상도, 저장은 원래 크기
         src_t = plan.orig_of_view(new.t)
         key = hashlib.md5(json.dumps([pj.source_video, src_t, new.to_dict(), o.aspect, o.fill],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
@@ -982,7 +1178,7 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, title: str, opts: ExportOp
         ok = source == "frame" or (image and Path(image).is_file())
         if ok and not png.exists():
             try:
-                render_thumbnail(png, new, o, Path(pj.source_video), src_t)
+                render_thumbnail(png, new, o_prev, Path(pj.source_video), src_t)
             except FFmpegError as e:
                 show_ffmpeg_error(e)
         if ok and png.exists():
@@ -1054,15 +1250,19 @@ def page_edit():
     # 영상 옵션
     st.subheader("영상 옵션")
     o1, o2, o3, o4 = st.columns(4)
-    aspect = o1.radio("비율", ["9:16", "original"], format_func={"9:16": "9:16 (릴스)", "original": "원본 비율"}.get)
+    for k, v in OPT_DEFAULTS.items():
+        S.setdefault(k, v)
+    aspect = o1.radio("비율", ["9:16", "original"], format_func={"9:16": "9:16 (릴스)", "original": "원본 비율"}.get,
+                      key="opt_aspect")
     fill = o2.radio("9:16 채우기", ["crop", "blur"], format_func={"crop": "가운데 크롭", "blur": "위아래 흐림 배경"}.get,
-                    disabled=aspect != "9:16")
-    fps_keep = o3.radio("fps", ["30", "원본 유지"]) == "원본 유지"
-    burn = o4.checkbox("자막 입히기", True)
+                    disabled=aspect != "9:16", key="opt_fill")
+    fps_keep = o3.radio("fps", ["30", "원본 유지"], key="opt_fps") == "원본 유지"
+    burn = o4.checkbox("자막 입히기", key="opt_burn")
     hdr_mode = "mobius"
     if ffmpeg_utils.is_hdr(S.info):
         hdr_mode = o4.radio("HDR 원본 색 변환", ["mobius", "hable"], help="휴대폰 HDR 영상을 일반 화면용으로 바꿉니다.",
-                            format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get)
+                            format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get, key="opt_hdr")
+    opt_state = {k: S.get(k, v) for k, v in OPT_DEFAULTS.items()}
 
     subs_t = active_subs()
     in_seg = [x for x in subs_t if x[1] > seg_s and x[0] < seg_e]
@@ -1071,7 +1271,7 @@ def page_edit():
                          hdr_tonemap=hdr_mode, speed=plan.speed)
     subtitle_editor(sel, seg_s, seg_e, plan)
     subs_t = active_subs()
-    title = safe_name((h["title"] if h else "구간") + f"_{seg_s:.0f}-{seg_e:.0f}")
+    title = history.clip_title(h, seg_s, seg_e)
     ending = ending_panel(clip, plan, sel)
     thumbnail_panel(clip, plan, sel, title, opts, seg_s)
     extra = dict(inserts=inserts, overlays=overlays, ending=ending)
@@ -1111,8 +1311,12 @@ def page_edit():
             res = export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, out, opts,
                               progress=lambda x: bar.progress(x, f"내보내는 중… {x * 100:.0f}%"), **extra)
             bar.empty()
-            st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초)")
+            st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초) — ④ 제작 기록에 남겼습니다.")
             S.last_export = str(res["mp4"])
+            thumb = out.with_name(f"{title}_썸네일.jpg")
+            history.record(pj.dir, kind="mp4", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
+                           options=opt_state, style=style.to_dict(), mp4=res["mp4"], srt=res["srt"],
+                           thumbnail=thumb if thumb.exists() else None, duration=res["duration"])
         except FFmpegError as e:
             bar.empty()
             show_ffmpeg_error(e)
@@ -1120,10 +1324,13 @@ def page_edit():
         if st.button("내보낸 폴더 열기"):
             os.startfile(Path(S.last_export).parent)
 
-    capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra)
+    def capcut_done(r):
+        history.record(pj.dir, kind="capcut", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
+                       options=opt_state, style=style.to_dict(), draft=r["name"])
+    capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, capcut_done)
 
 
-def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra):
+def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, on_done=None):
     """캡컷 프로젝트(초안) 만들기 — 타임라인 그대로 옮겨 캡컷에서 계속 편집."""
     st.subheader("캡컷 프로젝트로 보내기")
     st.caption("무음 컷·직접 삭제·끼워넣기·화면 덮기·배속을 캡컷 타임라인 그대로 만들고, 자막은 캡컷 텍스트로 넣습니다 "
@@ -1141,6 +1348,8 @@ def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra):
             st.success(f"캡컷 프로젝트 '{r['name']}'를 만들었습니다 (영상 {r['video']}개, 덮기 {r['overlay']}개, "
                        f"자막 {r['text']}개" + (", 엔딩 목소리" if r.get("voice") else "")
                        + "). 캡컷이 켜져 있으면 껐다가 다시 열어야 목록에 보입니다.")
+            if on_done:
+                on_done(r)
         except CapCutError as e:
             st.error(str(e))
 
