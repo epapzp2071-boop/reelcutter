@@ -554,17 +554,25 @@ def render_cards():
     if not hls:
         return
     st.subheader(f"후보 {len(hls)}개")
-    st.caption("⚠️ 자막에는 웃음·말투·표정 정보가 없으므로 추천은 참고용입니다. 최종 판단은 직접 확인하세요.")
+    st.caption("⚠️ 자막에는 웃음·말투·표정 정보가 없으므로 추천은 참고용입니다. 최종 판단은 직접 확인하세요. "
+               "최근에 추가된 후보가 먼저 보입니다.")
+    order = sorted(range(len(hls)), key=lambda i: (-hls[i].get("round", 1), i))
     cols = st.columns(2)
-    for i, h in enumerate(hls):
-        with cols[i % 2].container(border=True):
-            st.markdown(f"#### {h['title']}")
+    for n, i in enumerate(order):
+        h = hls[i]
+        with cols[n % 2].container(border=True):
+            rnd = h.get("round", 1)
+            st.markdown(f"#### {h['title']}" + (f"  :blue-badge[🆕 {rnd}차 추천]" if rnd > 1 else ""))
             st.markdown(f"⏱ **{short_time(h['start'])} ~ {short_time(h['end'])}** ({h['end'] - h['start']:.1f}초)"
                         f"  ·  ⭐ **{h['score']:.1f}**")
             st.markdown(f"> {h['hook']}")
             st.markdown(f"**흐름**: {h['story']}")
             st.caption(f"추천 이유: {h['reason']}")
-            st.button("편집 열기 →", key=f"open_{h['id']}", on_click=open_editor, args=(h["id"],))
+            b1, b2 = st.columns([3, 1])
+            b1.button("편집 열기 →", key=f"open_{h['id']}", on_click=open_editor, args=(h["id"],))
+            with b2.popover("🗑 삭제"):
+                st.caption("목록에서 지웁니다. 내보낸 릴스는 ④ 제작 기록에서 되살릴 수 있습니다.")
+                st.button("이 후보 삭제", key=f"del_{h['id']}", type="primary", on_click=delete_candidate, args=(h["id"],))
 
 
 def open_editor(hid):
@@ -573,12 +581,26 @@ def open_editor(hid):
     S.pop("preview", None)
 
 
-def apply_result(items):
-    pj.highlights = items
+def delete_candidate(hid):
+    pj.highlights = [h for h in pj.highlights if h.get("id") != hid]
     save()
+    if S.get("selected_hl") == hid:
+        S.pop("selected_hl", None)
+
+
+def apply_result(items, add: bool):
+    """add=True: 지금 후보는 그대로 두고 새 후보만 뒤에 붙인다 (겹치는 것은 버림)."""
     S.pop("hl_error", None)
-    if not items:
-        st.warning("조건(길이·겹침)을 통과한 후보가 없습니다. 길이 범위를 넓혀 다시 시도해 보세요.")
+    if add and pj.highlights:
+        pj.highlights, added, dropped = highlights.merge_new(pj.highlights, items)
+        S.hl_msg = (("ok", f"새 후보 {added}개를 추가했습니다 (지금 {len(pj.highlights)}개)."
+                     + (f" 기존 후보와 겹치는 {dropped}개는 뺐습니다." if dropped else "")) if added else
+                    ("warn", "기존 후보와 겹치지 않는 새 후보가 없습니다. 원하는 주제를 적거나 길이 범위를 바꿔 다시 시도해 보세요."))
+    else:
+        pj.highlights = [{**x, "round": 1} for x in items]
+        S.hl_msg = ("ok", f"후보 {len(items)}개를 받았습니다.") if items else \
+            ("warn", "조건(길이·겹침)을 통과한 후보가 없습니다. 길이 범위를 넓혀 다시 시도해 보세요.")
+    save()
 
 
 def page_highlights():
@@ -597,6 +619,22 @@ def page_highlights():
     if min_len >= max_len:
         st.error("최소 길이가 최대 길이보다 작아야 합니다.")
         return
+    add, ready = True, True
+    if pj.highlights:
+        mode = st.radio("추천 방식", ["add", "replace"], horizontal=True, key="hl_mode",
+                        format_func={"add": f"지금 후보 {len(pj.highlights)}개는 그대로 두고, 다른 주제로 더 받기",
+                                     "replace": "후보를 모두 지우고 처음부터 다시"}.get)
+        add = mode == "add"
+        if not add:
+            st.warning("지금 후보와 그 편집 내용(썸네일·엔딩·끼워넣기 등)이 목록에서 사라집니다. "
+                       "내보낸 릴스는 ④ 제작 기록의 '기록 당시 설정으로 열기'로 되살릴 수 있습니다.")
+            ready = st.checkbox("확인했습니다. 모두 지우고 새로 받겠습니다.", key="hl_confirm")
+    focus = st.text_input("원하는 주제·키워드 (선택)", key="hl_focus", placeholder="예: 육아, 게임, 학교 이야기",
+                          help="적으면 그 주제와 관련된 구간을 우선해서 고릅니다.")
+    existing = pj.highlights if add and pj.highlights else None
+    if S.get("hl_msg"):
+        kind, msg = S.pop("hl_msg")
+        (st.success if kind == "ok" else st.warning)(msg)
 
     if S.provider == "claude_cli":
         p = get_provider("claude_cli", model=os.getenv("CLAUDE_MODEL") or None)
@@ -607,14 +645,17 @@ def page_highlights():
         else:
             st.error("claude 미설치 — 공식 설치 프로그램으로 설치하고 터미널에서 `claude`를 실행해 구독 계정으로 "
                      "로그인하세요. 지금은 복사·붙여넣기 방식을 쓸 수 있습니다.")
-        if st.button("추천 받기", type="primary", disabled=not p.available()):
+        label = "다른 주제로 더 추천 받기" if existing else "추천 받기"
+        if st.button(label, type="primary", disabled=not (p.available() and ready)):
             bar = st.progress(0.0, "Claude Code에 요청 중… (첫 호출은 수십 초 걸릴 수 있습니다)")
             try:
                 items = highlights.recommend(
                     p, subs, duration, min_len, max_len,
-                    progress=lambda n, m: bar.progress((n - 1) / m, f"요청 중… ({n}/{m} 조각)"))
+                    progress=lambda n, m: bar.progress((n - 1) / m, f"요청 중… ({n}/{m} 조각)"),
+                    existing=existing, focus=focus)
                 bar.empty()
-                apply_result(items)
+                apply_result(items, add)
+                st.rerun()
             except LLMError as e:
                 bar.empty()
                 S.hl_error = str(e)
@@ -623,7 +664,7 @@ def page_highlights():
             st.code(S.hl_error[-1500:], language=None)
             st.button("복사·붙여넣기로 계속하기", on_click=lambda: S.update(provider="manual", hl_error=None))
     else:
-        prompts = highlights.manual_prompts(subs, min_len, max_len)
+        prompts = highlights.manual_prompts(subs, min_len, max_len, existing=existing, focus=focus)
         st.markdown("**①** 아래 프롬프트를 복사(상자 오른쪽 위 아이콘) → **②** [claude.ai 열기](https://claude.ai/new) 에 "
                     "붙여넣고 전송 → **③** 받은 답을 그대로 아래 칸에 붙여넣기 → **④** 불러오기")
         pasted = []
@@ -632,12 +673,13 @@ def page_highlights():
             with st.expander(label, expanded=len(prompts) == 1 and len(text) < 20_000):
                 st.code(text, language=None, wrap_lines=True)
             pasted.append(st.text_area(f"답 붙여넣기 {i}/{len(prompts)}", height=160, key=f"paste_{i}_{len(prompts)}"))
-        if st.button("불러오기", type="primary"):
+        if st.button("불러오기", type="primary", disabled=not ready):
             if not all(x.strip() for x in pasted):
                 st.error("모든 칸에 답을 붙여넣어 주세요.")
             else:
                 try:
-                    apply_result(highlights.from_manual(pasted, subs, duration, min_len, max_len))
+                    apply_result(highlights.from_manual(pasted, subs, duration, min_len, max_len), add)
+                    st.rerun()
                 except LLMError as e:
                     st.error(str(e))
     render_cards()

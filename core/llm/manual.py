@@ -13,7 +13,8 @@ class ManualProvider:
 
     def build_prompt(self, system_prompt, user_text, schema):
         return (system_prompt + "\n\n# 출력 형식\n아래 JSON 스키마에 맞는 JSON만, 코드블록 없이 출력하세요.\n"
-                + json.dumps(schema, ensure_ascii=False, indent=2) + "\n\n# 자막\n" + user_text)
+                + json.dumps(schema, ensure_ascii=False, indent=2)
+                + ("\n\n" if user_text.startswith("# ") else "\n\n# 자막\n") + user_text)   # 제목이 이미 있으면 그대로
 
     def parse(self, pasted: str) -> dict:
         fence = "`" * 3                     # 문서 안 코드블록이 끊기지 않도록 백틱 3개를 직접 쓰지 않음

@@ -5,7 +5,7 @@ from pathlib import Path
 import jsonschema
 
 from core.llm import LLMError
-from core.subtitles import Sub, to_prompt_text
+from core.subtitles import Sub, fmt_time, to_prompt_text
 
 PROMPT_DIR = Path(__file__).resolve().parents[1] / "prompts"
 CHUNK_OVERLAP = 300.0           # 긴 자막을 나눌 때 조각끼리 5분 겹침
@@ -115,24 +115,64 @@ def postprocess(items: list[dict], subs: list[Sub], duration: float | None,
     return out
 
 
+# ── 추가 추천 (기존 후보 유지) ─────────────────────────────────────
+
+EXTRA_RULES = """
+
+## 추가 추천
+- 아래 **이미 고른 후보**는 사용자가 갖고 있습니다. 이 구간들과 **겹치지 않는 새 구간**만 고르세요.
+- 이미 고른 후보와 **같은 이야기·같은 주제는 다시 고르지 말고, 다른 주제**를 찾아 주세요.
+- 새로 고를 만한 구간이 적으면 적게 골라도 됩니다(최소 1개)."""
+
+
+def request_header(existing: list[dict] | None = None, focus: str = "") -> str:
+    """자막 앞에 붙이는 안내: 원하는 주제 + 이미 고른 후보(겹치지 말 것)."""
+    parts = []
+    if focus.strip():
+        parts.append(f"# 원하는 주제\n이 주제·키워드와 관련된 구간을 우선해서 골라 주세요: {focus.strip()}")
+    if existing:
+        rows = [f"- {fmt_time(h['start'])}-{fmt_time(h['end'])} 「{h.get('title', '')}」"
+                + (f" — {h['story']}" if h.get("story") else "") for h in sorted(existing, key=lambda x: x["start"])]
+        parts.append("# 이미 고른 후보 (이 구간·주제는 피하세요)\n" + "\n".join(rows))
+    return ("\n\n".join(parts) + "\n\n# 자막\n") if parts else ""
+
+
+def merge_new(existing: list[dict], new: list[dict], max_overlap: float = 0.5, round_no: int | None = None):
+    """기존 후보는 그대로 두고, 기존과 많이 겹치는 새 후보는 버린 뒤 뒤에 붙인다.
+    새 후보 id는 기존과 겹치지 않게 다시 매긴다. 반환: (합친 목록, 추가한 수, 겹쳐서 뺀 수)."""
+    used = {h.get("id") for h in existing}
+    rnd = round_no or (max((h.get("round", 1) for h in existing), default=0) + 1)
+    added, dropped, n = [], 0, 1
+    for h in new:
+        if any(_overlap_ratio(h, o) >= max_overlap for o in existing + added):
+            dropped += 1
+            continue
+        while f"h{n}" in used:
+            n += 1
+        used.add(f"h{n}")
+        added.append({**h, "id": f"h{n}", "round": rnd})
+    return list(existing) + added, len(added), dropped
+
+
 # ── 전체 흐름 ────────────────────────────────────────────────────
 
-def build_requests(subs: list[Sub], max_chars: int) -> list[str]:
-    """provider에 보낼 자막 텍스트 조각들. 번호는 전체 기준으로 유지."""
+def build_requests(subs: list[Sub], max_chars: int, header: str = "") -> list[str]:
+    """provider에 보낼 자막 텍스트 조각들(header를 앞에 붙임). 번호는 전체 기준으로 유지."""
     out = []
     index = {id(s): i for i, s in enumerate(subs, 1)}
-    for c in chunk_subs(subs, max_chars):
-        out.append(to_prompt_text(c, index[id(c[0])]))
+    for c in chunk_subs(subs, max(1000, max_chars - len(header))):
+        out.append(header + to_prompt_text(c, index[id(c[0])]))
     return out
 
 
 def recommend(provider, subs: list[Sub], duration: float | None, min_len: float = 15, max_len: float = 60,
-              progress=None) -> list[dict]:
-    """provider.complete_json으로 후보를 받아 검증·후처리. 조각마다 스키마 실패 시 1회 재요청."""
+              progress=None, existing: list[dict] | None = None, focus: str = "") -> list[dict]:
+    """provider.complete_json으로 후보를 받아 검증·후처리. 조각마다 스키마 실패 시 1회 재요청.
+    existing이 있으면 그 구간·주제를 피한 새 후보를 받는다 (합치기는 merge_new)."""
     if not subs:
         raise LLMError("자막이 없습니다. SRT 파일을 먼저 불러오세요.")
-    system, schema = load_prompt(min_len, max_len), load_schema()
-    texts = build_requests(subs, provider.max_input_chars)
+    system, schema = load_prompt(min_len, max_len) + (EXTRA_RULES if existing else ""), load_schema()
+    texts = build_requests(subs, provider.max_input_chars, request_header(existing, focus))
     items = []
     for n, text in enumerate(texts, 1):
         if progress:
@@ -147,11 +187,13 @@ def recommend(provider, subs: list[Sub], duration: float | None, min_len: float 
     return postprocess(items, subs, duration, min_len, max_len)
 
 
-def manual_prompts(subs: list[Sub], min_len: float = 15, max_len: float = 60, max_chars: int = 150_000) -> list[str]:
+def manual_prompts(subs: list[Sub], min_len: float = 15, max_len: float = 60, max_chars: int = 150_000,
+                   existing: list[dict] | None = None, focus: str = "") -> list[str]:
     from core.llm.manual import ManualProvider
     mp = ManualProvider()
-    system, schema = load_prompt(min_len, max_len), load_schema()
-    return [mp.build_prompt(system, t, schema) for t in build_requests(subs, max_chars)]
+    system, schema = load_prompt(min_len, max_len) + (EXTRA_RULES if existing else ""), load_schema()
+    return [mp.build_prompt(system, t, schema)
+            for t in build_requests(subs, max_chars, request_header(existing, focus))]
 
 
 def from_manual(pasted: list[str], subs: list[Sub], duration: float | None,

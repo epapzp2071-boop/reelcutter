@@ -116,3 +116,35 @@ def test_from_manual_same_result():
     pasted = '좋아요!\n```json\n{"highlights": [' + __import__("json").dumps(h("h1", 1.0, 20.0, 8)) + ']}\n```'
     out = from_manual([pasted], SUBS, 119.8)
     assert (out[0]["start"], out[0]["end"]) == (0.0, 23.8)
+
+
+def test_additional_recommendation_keeps_existing():
+    from core.highlights import manual_prompts, merge_new
+    existing = [{**h("h1", 0.0, 23.8, 9), "title": "첫 이야기", "story": "도입 → 반전", "thumbnail": {"text": "내 썸네일"}},
+                {**h("c1", 40.0, 63.8, 6), "title": "복사한 후보"}]
+    seen = {}
+
+    class Capture:
+        max_input_chars = 150_000
+
+        def complete_json(self, system, user, schema):
+            seen.update(system=system, user=user)
+            return {"highlights": [h("h1", 1.0, 20.0, 9.5),       # 기존 h1과 겹침 → 버림
+                                   h("h2", 72.0, 95.8, 7)]}       # 새 주제
+    new = recommend(Capture(), SUBS, 119.8, existing=existing, focus="육아")
+    # AI에 기존 후보(시간·제목·요약)와 원하는 주제를 알리고, 다른 주제를 고르라고 지시
+    assert "이미 고른 후보" in seen["user"] and "「첫 이야기」 — 도입 → 반전" in seen["user"]
+    assert "00:00:00.000-00:00:23.800" in seen["user"] and "육아" in seen["user"]
+    assert "다른 주제" in seen["system"] and seen["user"].index("# 자막") < seen["user"].index("[1]")
+    merged, added, dropped = merge_new(existing, new)
+    assert (added, dropped) == (1, 1)
+    assert merged[:2] == existing                                  # 기존 후보·편집 내용 그대로
+    assert merged[2]["id"] == "h2" and merged[2]["round"] == 2 and merged[2]["start"] == 72.0
+    merged2, added, _ = merge_new(merged, [h("h1", 96.0, 119.8, 5)])
+    assert added == 1 and merged2[3]["id"] == "h3" and merged2[3]["round"] == 3   # id 겹치지 않게
+    # 처음 추천(기존 없음)이면 안내문이 붙지 않는다
+    recommend(Capture(), SUBS, 119.8)
+    assert "이미 고른 후보" not in seen["user"] and "다른 주제" not in seen["system"]
+    # 복사·붙여넣기 프롬프트에도 같은 안내
+    text = manual_prompts(SUBS, existing=existing, focus="게임")[0]
+    assert "이미 고른 후보" in text and "게임" in text and text.count("# 자막") == 1
