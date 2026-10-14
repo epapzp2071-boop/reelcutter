@@ -482,7 +482,8 @@ def pick_font_file():
 
 def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
     """자막 스타일 설정 + 한 장면 미리보기. 바뀔 때마다 project.json에 저장."""
-    if not S.get("sty_loaded"):
+    # 다른 단계(페이지)에 다녀오면 Streamlit이 그려지지 않은 위젯 값(sty_*)을 지운다 → 저장된 스타일로 다시 채운다
+    if not S.get("sty_loaded") or any(f"sty_{k}" not in S for k in STYLE_KEYS if k != "font_file"):
         set_style_state(pj.subtitle_style)
     st.subheader("자막 스타일")
     left, right = st.columns([2, 1])
