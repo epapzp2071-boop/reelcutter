@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core import ffmpeg_utils
-from core.compose import Insert, Overlay, Plan, is_image
+from core.compose import Ending, Insert, Overlay, Plan, is_image
 from core.style import SubtitleStyle, build_ass, play_res
 from core.subtitles import split_for_reels, write_srt
 from core.timeline import segment_subs
@@ -73,13 +73,26 @@ def output_size(o: ExportOptions, src_w: int | None, src_h: int | None):
     return round(src_w * h / src_h / 2) * 2, h
 
 
-def clip_subs(subs, plan: Plan, o: ExportOptions):
-    """구간 자막: 구간 기준 이동 + 컷 적용 + 릴스용 줄나눔 + 끼워넣기만큼 밀기. subs: [(s, e, text)] 원본 기준."""
+def clip_subs(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None):
+    """구간 자막: 구간 기준 이동 + 컷 적용 + 릴스용 줄나눔 + 끼워넣기만큼 밀기 (+ 엔딩 자막).
+    subs: [(s, e, text)] 원본 기준. 반환은 최종 영상 시간(배속 적용 후)."""
     main = split_for_reels(segment_subs(subs, plan.seg_s, plan.seg_e, plan.cuts),
                            o.style.max_chars, o.style.max_lines)
     events = plan.map_events([s.as_tuple() for s in main])
     sp = o.speed or 1.0                                  # 배속이면 최종 영상 시간 = 릴스 시간 / 배속
-    return [(round(a / sp, 3), round(b / sp, 3), t) for a, b, t in events] if sp != 1.0 else events
+    if sp != 1.0:
+        events = [(round(a / sp, 3), round(b / sp, 3), t) for a, b, t in events]
+    if not (ending and ending.active):
+        return events
+    e0, e1 = ending.window(plan.length / sp)
+    rows = [(float(a), float(b), str(t)) for a, b, t in ending.subs if str(t or "").strip() and float(b) > float(a)]
+    if ending.mode == "over" and rows:                   # 엔딩 자막이 있으면 그동안 본편 자막은 내린다
+        events = [(a, round(min(b, e0), 3), t) for a, b, t in events if a < e0 - 0.2]
+    for x in split_for_reels(rows, o.style.max_chars, o.style.max_lines):
+        a, b = round(e0 + x.start, 3), round(min(e1, e0 + x.end), 3)
+        if b - a >= 0.2:
+            events.append((a, b, x.text))
+    return sorted(events)
 
 
 def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main: bool) -> list[str]:
@@ -98,8 +111,9 @@ def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main
 
 
 def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], overlays: list[Overlay],
-                subs_file: str | None, fonts_dir: str | None, ov_info: list[dict] | None = None):
-    """filter_complex 문자열과 입력 목록. 입력 0 = 원본(-ss seg_s), 그다음 끼워넣기들, 그다음 덮기들.
+                subs_file: str | None, fonts_dir: str | None, ov_info: list[dict] | None = None,
+                ending: Ending | None = None, src_file: str | None = None, end_info: dict | None = None):
+    """filter_complex 문자열과 입력 목록. 입력 0 = 원본(-ss seg_s), 그다음 끼워넣기들, 덮기들, 엔딩 화면, 목소리.
     반환: (inputs: [[ffmpeg 입력 인자...]], graph: str)"""
     W, H = output_size(o, info.get("width"), info.get("height"))
     fps = o.fps or round(info.get("fps") or 30, 3)
@@ -175,15 +189,59 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
             parts.append(f"{base}[os{oi}_{q}]overlay=0:0:eof_action=pass:enable='between(t,{s:.3f},{e:.3f})'{nxt}")
             base = nxt
 
-    tail = []
     if abs(o.speed - 1.0) > 1e-6:                       # 배속: 화면은 시간축 압축 후 fps 다시 맞춤, 소리는 음높이 유지
-        tail += [f"setpts=PTS/{o.speed:.6g}", f"fps={fps:g}"]
-        parts.append(f"[ca]{atempo_chain(o.speed)}[aout]")
+        parts.append(base + f"setpts=PTS/{o.speed:.6g},fps={fps:g}[vsp]")
+        parts.append(f"[ca]{atempo_chain(o.speed)}[asp]")
     else:
-        parts.append("[ca]anull[aout]")
-    if subs_file:                                       # 자막은 배속 적용 뒤 시간으로 만든다 (clip_subs)
-        tail.append(f"subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else ""))
-    parts.append(base + (",".join(tail) if tail else "null") + "[vout]")
+        parts += [base + "null[vsp]", "[ca]anull[asp]"]
+    vcur, acur = "[vsp]", "[asp]"
+
+    if ending and ending.active:                        # 엔딩 멘트 (배속 없음)
+        e0, e1 = ending.window(plan.length / (o.speed or 1.0))
+        L = e1 - e0
+        bg = max(0.0, float(ending.bg_volume))
+        if ending.mode == "append":
+            ii = len(inputs) + 1
+            pic, ei = ending.picture, end_info or {}
+            if pic == "file" and is_image(ending.file):
+                inputs.append(["-loop", "1", "-framerate", f"{fps:g}", "-t", f"{L:.3f}", "-i", ending.file])
+            elif pic == "file":
+                inputs.append(["-ss", f"{ending.src_in:.3f}", "-t", f"{L:.3f}", "-i", ending.file])
+            elif pic == "freeze":                       # 마지막 본편 장면 한 장
+                last = (plan.keeps[-1][1] if plan.keeps else plan.seg_e) - 0.1
+                inputs.append(["-ss", f"{max(0.0, last):.3f}", "-t", "0.5", "-i", src_file])
+                ei = info
+            else:                                       # 원본 이어서
+                inputs.append(["-ss", f"{plan.seg_e:.3f}", "-t", f"{L:.3f}", "-i", src_file])
+                ei = info
+            first = "trim=end_frame=1," if pic == "freeze" else ""
+            parts.append(f"[{ii}:v]{first}setpts=PTS-STARTPTS[env]")
+            parts += _layout("[env]", "[enl]", o, W, H, "e", main=pic != "file")
+            parts.append(f"[enl]{norm_for(ei)},tpad=stop_mode=clone:stop_duration={L:.3f},"
+                         f"trim=end={L:.3f},setpts=PTS-STARTPTS[ev]")
+            if pic != "freeze" and ei.get("has_audio") and bg > 0 and not (pic == "file" and is_image(ending.file)):
+                parts.append(f"[{ii}:a]{AUDIO_FMT},asetpts=PTS-STARTPTS,volume={bg:.3f},apad,atrim=end={L:.3f}[ea]")
+            else:
+                parts.append(f"anullsrc=r=48000:cl=stereo,atrim=end={L:.3f}[ea]")
+            parts.append(f"{vcur}{acur}[ev][ea]concat=n=2:v=1:a=1[vend][aend]")
+            vcur, acur = "[vend]", "[aend]"
+        elif bg < 0.999:                                # 마지막 부분 위에: 그동안 영상 소리만 줄인다
+            parts.append(f"{acur}volume={bg:.3f}:enable='between(t,{e0:.3f},{e1:.3f})'[aduck]")
+            acur = "[aduck]"
+        if ending.voice:
+            ii = len(inputs) + 1
+            inputs.append(["-i", ending.voice])
+            ms = int(round(e0 * 1000))
+            parts.append(f"[{ii}:a]{AUDIO_FMT},asetpts=PTS-STARTPTS,volume={ending.voice_volume:.3f},"
+                         f"atrim=end={L:.3f},adelay={ms}|{ms}[vo]")
+            parts.append(f"{acur}[vo]amix=inputs=2:duration=first:normalize=0[amix]")
+            acur = "[amix]"
+
+    if subs_file:                                       # 자막은 배속·엔딩 적용 뒤 시간으로 만든다 (clip_subs)
+        parts.append(f"{vcur}subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else "") + "[vout]")
+    else:
+        parts.append(f"{vcur}null[vout]")
+    parts.append(f"{acur}anull[aout]")
     return inputs, ";".join(parts)
 
 
@@ -211,32 +269,37 @@ def media_info_any(path) -> dict:
 
 def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path,
                 o: ExportOptions | None = None, progress=None, ffmpeg: str | None = None,
-                inserts: list[Insert] = (), overlays: list[Overlay] = ()) -> dict:
+                inserts: list[Insert] = (), overlays: list[Overlay] = (), ending: Ending | None = None) -> dict:
     """구간 [seg_s, seg_e](원본 기준)을 컷·끼워넣기·덮기 적용해 out_mp4로. 같은 이름의 .srt(릴스 시간)도 쓴다.
     progress(0~1) 콜백. 반환: {"mp4", "srt", "duration"}."""
     o = o or ExportOptions()
     src, out_mp4 = Path(src), Path(out_mp4)
     info = ffmpeg_utils.media_info(src)
     seg_e = min(seg_e, info["duration"] or seg_e)
-    for f in [x.file for x in inserts] + [x.file for x in overlays]:
+    ending = ending if ending and ending.active else None
+    for f in [x.file for x in inserts] + [x.file for x in overlays] + (ending.files() if ending else []):
         if not Path(f).is_file():
             raise ffmpeg_utils.FFmpegError(f"추가한 파일을 찾을 수 없습니다: {f}")
     ins_info = [media_info_any(x.file) for x in inserts]
     ov_info = [media_info_any(x.file) for x in overlays]
+    end_info = media_info_any(ending.file) if ending and ending.picture == "file" and ending.mode == "append" else None
     plan = Plan(seg_s, seg_e, cuts, inserts)
     if not plan.pieces:
         raise ffmpeg_utils.FFmpegError("남길 구간이 없습니다 (구간 전체가 컷).")
     total = plan.length / (o.speed or 1.0)
+    if ending:
+        total = ending.window(total)[1]
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    events = clip_subs(subs or [], plan, o)
+    events = clip_subs(subs or [], plan, o, ending)
     out_srt = write_srt(events, out_mp4.with_suffix(".srt"))
 
     with tempfile.TemporaryDirectory(prefix="reelcutter_") as work:
         work = Path(work)
         subs_file, fonts_dir = _prepare_subs(work, events, o, info)
         tmp_out = work / "out.mp4"           # 실패 시 반쯤 쓴 파일이 남지 않게 임시로 만든 뒤 옮김
-        extra, fc = build_graph(plan, o, info, ins_info, list(overlays), subs_file, fonts_dir, ov_info)
+        extra, fc = build_graph(plan, o, info, ins_info, list(overlays), subs_file, fonts_dir, ov_info,
+                                ending, str(src), end_info)
         cmd = [ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
                "-ss", f"{seg_s:.3f}", "-t", f"{seg_e - seg_s:.3f}", "-i", str(src)]
         for args in extra:

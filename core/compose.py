@@ -6,7 +6,7 @@
   본편 시간  — 구간 시작 = 0, 컷 적용 후 (끼워넣기 전)
   릴스 시간  — 끼워넣은 영상까지 들어간 최종 영상 시간
 """
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from core.timeline import keep_ranges, merge_cuts, remap, segment_cuts
@@ -42,6 +42,49 @@ class Overlay:
 
     def to_dict(self):
         return asdict(self)
+
+
+@dataclass
+class Ending:
+    """엔딩 멘트. 릴스 뒤에 붙이거나(append) 릴스 마지막 length초 위에 얹는다(over).
+    그 동안 영상 소리는 bg_volume으로 줄이고, 내 목소리(voice)와 엔딩 자막(subs, 엔딩 시작 기준 초)을 넣는다.
+    배속은 적용하지 않는다 (목소리는 원래 빠르기)."""
+    enabled: bool = False
+    mode: str = "append"            # "append"(뒤에 붙이기) | "over"(마지막 부분 위에)
+    length: float = 5.0
+    picture: str = "continue"       # append일 때 화면: "continue"(원본 이어서) | "freeze"(마지막 장면 정지) | "file"
+    file: str = ""                  # picture == "file"일 때 영상·사진
+    src_in: float = 0.0
+    bg_volume: float = 0.2          # 엔딩 동안 영상 소리 크기 (0 = 끔, 1 = 그대로)
+    voice: str = ""                 # 목소리 파일 (녹음 또는 선택)
+    voice_volume: float = 1.0
+    subs: list = field(default_factory=list)   # [[s, e, text]] 엔딩 시작 기준 초
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "Ending":
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in (d or {}).items() if k in names})
+
+    @property
+    def active(self) -> bool:
+        return bool(self.enabled) and self.length > 0.05
+
+    def window(self, view_length: float):
+        """최종 영상에서 엔딩 위치: (시작, 끝=전체 길이). 꺼져 있으면 (view_length, view_length)."""
+        if not self.active:
+            return view_length, view_length
+        if self.mode == "over":
+            return max(0.0, view_length - self.length), view_length
+        return view_length, view_length + self.length
+
+    def files(self) -> list[str]:
+        out = [self.voice] if self.voice else []
+        if self.active and self.mode == "append" and self.picture == "file" and self.file:
+            out.append(self.file)
+        return out if self.active else []
 
 
 def from_dicts(cls, items):

@@ -63,8 +63,8 @@ def play_res(aspect: str, src_w: int | None, src_h: int | None):
     return round(REF_H * src_w / src_h), REF_H
 
 
-def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = REF_H) -> str:
-    """events: [(start, end, text)] (text 안 줄바꿈은 \\n)."""
+def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = REF_H, raw: bool = False) -> str:
+    """events: [(start, end, text)] (text 안 줄바꿈은 \\n). raw=True면 text가 이미 ASS 문법(색 바꿈 태그 등)."""
     st = style
     k = play_h / REF_H
     if st.box:
@@ -89,7 +89,7 @@ def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = RE
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    body = [f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Default,,0,0,0,,{ass_text(t)}" for s, e, t in events]
+    body = [f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Default,,0,0,0,,{t if raw else ass_text(t)}" for s, e, t in events]
     return "\n".join(head + body) + "\n"
 
 
