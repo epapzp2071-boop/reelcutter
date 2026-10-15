@@ -38,3 +38,15 @@ def test_reel_cuts_merges_all():
     assert out == [(3.08, 3.52), (8.0, 8.5), (9.08, 10.0)]
     assert reel_cuts(c, subs, 0, 10, Tempo.from_preset("natural")) == [(3.15, 3.45)]   # 자막 틈 끔
     assert Tempo.from_dict(t.to_dict()) == t and set(PRESETS) == {"natural", "fast", "faster"}
+
+
+def test_positive_threshold_for_noisy_audio():
+    """주변 잡음이 큰 영상: 말소리 -15dB, 쉬는 곳도 잡음 때문에 -18dB. 음수 기준으로는 못 자르고 양수 쪽으로 올려야 잘린다."""
+    c = np.full(1000, -15.0, dtype=np.float32)
+    c[300:360] = -18
+    t = Tempo.from_preset("fast")
+    assert silence_cuts(c, 0, 10, t) == []                                 # -25 dB: 잡음이 기준보다 커서 안 잘림
+    t.threshold_db = 0.0                                                   # 말소리와 같은 크기까지 → 잡음 구간 잘림
+    assert silence_cuts(c, 0, 10, t) == [(3.08, 3.52)]
+    t.threshold_db = 5.0                                                   # 양수: 기준이 말소리보다 큼 → 전부 무음
+    assert silence_cuts(c, 0, 10, t) == [(0.0, 10.0)]

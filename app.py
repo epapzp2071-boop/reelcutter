@@ -535,8 +535,11 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
         cb = dict(on_change=_tempo_custom, args=(sel, keys))
         c1, c2 = st.columns(2)
         c1.markdown("**소리 크기 기준**")
-        c1.slider("무음 기준 (말소리보다 dB 낮으면)", -40.0, -10.0, float(cur.threshold_db), 1.0,
-                  key=keys["threshold_db"], **cb)
+        c1.slider("무음 기준 (평소 말소리 대비 dB)", -40.0, 15.0, float(cur.threshold_db), 1.0,
+                  key=keys["threshold_db"], format="%+.0f dB", **cb,
+                  help="그래프의 점선보다 작은 소리를 무음으로 봅니다. 음수 = 말소리보다 조용한 곳만 자름. "
+                       "주변 잡음(에어컨·바람·음악)이 커서 잘 안 잘리면 올리세요 — 0 이상(양수)도 됩니다. "
+                       "너무 올리면 작게 말한 부분까지 잘리니 미리보기로 확인하세요.")
         c1.slider("최소 무음 길이 (초)", 0.1, 2.0, float(cur.min_silence), 0.05, key=keys["min_silence"], **cb)
         c1.slider("무음 앞뒤 여유 (초)", 0.0, 0.3, float(cur.padding), 0.01, key=keys["padding"], **cb)
         c2.markdown("**자막 사이 빈 틈**")
@@ -555,6 +558,9 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
     st.markdown(f"구간 {seg_len:.1f}초 → 마 제거 **{cut_auto:.1f}초**({n_auto}곳)"
                 + (f" + 직접 삭제 {cut_all - cut_auto:.1f}초" if cut_all - cut_auto > 0.05 else "")
                 + f" → **{seg_len - cut_all:.1f}초** ({cut_all / seg_len * 100 if seg_len else 0:.0f}% 짧아짐, 배속 전)")
+    if seg_len and cut_all / seg_len > 0.6:
+        st.warning("⚠️ 구간의 절반 넘게 잘립니다. 무음 기준이 너무 높으면 말소리까지 무음으로 봅니다 — "
+                   "'직접 조절'에서 무음 기준을 낮추거나(그래프 점선이 말소리 아래로 오게) 세기를 낮추세요.")
 
     # 이 구간 파형 + 잘리는 곳
     a, b = int(seg_s / waveform.HOP), int(seg_e / waveform.HOP) + 1
@@ -575,8 +581,15 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
                                      y=[-3, -3, None] * len(subs_in), mode="lines", name="자막",
                                      line=dict(width=6, color="rgba(34,160,107,0.8)"),
                                      hovertext=[x[2] for x in subs_in for _ in range(3)], hoverinfo="text"))
+        speech = waveform.speech_level(curve)
+        thr_db = (t.threshold_db if t is not None else (pj.silence_params or {}).get("threshold_db", -25.0))
+        if t is not None or (pj.silence_params or {}).get("relative", True):
+            thr_db = speech + thr_db                    # 말소리 대비 → 실제 dB
+        fig.add_hline(y=thr_db, line_dash="dash", line_color="#888",
+                      annotation_text=f"무음 기준 {thr_db:.0f} dB (말소리 {speech:.0f} dB)", annotation_position="top left")
+        ymin = min(ymin, thr_db - 3)
         fig.update_layout(height=220, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="원본 시간(초)",
-                          yaxis=dict(range=[ymin, 0], title="dB"), legend=dict(orientation="h", y=1.15))
+                          yaxis=dict(range=[ymin, max(0.0, thr_db + 3)], title="dB"), legend=dict(orientation="h", y=1.15))
         st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
     st.caption("빨간 띠 = 잘리는 마, 초록 막대 = 자막. 결과는 아래 **미리보기 만들기**로 확인하세요. "
                "⚠️ 자막이 없는 말(웃음·감탄사 등)은 '자막 사이 틈'으로 함께 잘릴 수 있습니다 — 그럴 땐 그 틈 자르기를 끄거나 "
