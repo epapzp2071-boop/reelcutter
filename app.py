@@ -9,11 +9,12 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-from core import cache, ffmpeg_utils, highlights, history, silence, sub_edit, waveform
+from core import cache, ffmpeg_utils, highlights, history, sub_edit, tempo, waveform
 from core.export import ExportOptions, audio_clip, export_clip, preview_options, render_style_frame
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
@@ -25,14 +26,16 @@ from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
 from core.export import clip_subs, media_info_any
 from core.thumbnail import Thumbnail, render_thumbnail
-from core.timeline import merge_cuts, total_cut
+from core.timeline import merge_cuts
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
 st.set_page_config(page_title="ReelCutter", page_icon="✂️", layout="wide")
 S = st.session_state
-PAGES = ["① 무음 컷", "② 릴스 추천", "③ 편집·내보내기", "④ 제작 기록 · 정리"]
+# 마(말 없는 틈) 제거는 맨 앞 단계가 아니라 편집 화면에서 자막 다음에 릴스마다 정한다 (⚡ 템포)
+PAGES = ["① 릴스 추천", "② 편집·내보내기", "③ 제작 기록 · 정리"]
+P_REC, P_EDIT, P_HIST = PAGES
 
 
 def stale_modules() -> list[str]:
@@ -94,10 +97,6 @@ def project() -> Project | None:
 def save():
     if project():
         project().save()
-
-
-def cut_key(c) -> list:
-    return [round(c[0], 3), round(c[1], 3)]
 
 
 def active_subs() -> list[tuple]:
@@ -231,7 +230,7 @@ except FFmpegError as e:
     st.stop()
 
 
-# ── ④ 제작 기록 · 정리 (영상을 불러오지 않아도 볼 수 있음) ─────────────
+# ── ③ 제작 기록 · 정리 (영상을 불러오지 않아도 볼 수 있음) ─────────────
 
 OPT_DEFAULTS = {"opt_aspect": "9:16", "opt_fill": "crop", "opt_fps": "30", "opt_burn": True, "opt_hdr": "mobius"}
 CLIP_WIDGET_PREFIXES = ("s_", "e_", "end_", "th_", "speed_", "sub_editor_", "sty_sample_", "capcut_name_")
@@ -251,7 +250,7 @@ def _current_clip(data: dict, clip_id: str) -> dict | None:
 
 
 def open_from_history(project_dir: str, entry: dict, restore: bool):
-    """기록의 릴스를 ③ 편집 화면에서 연다. restore=True면 기록 당시 설정(릴스 설정·자막 스타일·영상 옵션)으로 되돌린다.
+    """기록의 릴스를 ② 편집 화면에서 연다. restore=True면 기록 당시 설정(릴스 설정·자막 스타일·영상 옵션)으로 되돌린다.
     버튼 콜백 (위젯이 그려지기 전이라 입력칸·선택 값을 바꿀 수 있다)."""
     d = Path(project_dir)
     if not (project() and project().dir.resolve() == d.resolve()):
@@ -296,7 +295,7 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
         S[f"s_{cid}"], S[f"e_{cid}"] = float(s0), float(e0)
     S.pop("preview", None)
     S.selected_hl = cid
-    S.page = PAGES[2]
+    S.page = P_EDIT
 
 
 def delete_record(project_dir: str, entry_id: str):
@@ -330,7 +329,7 @@ def history_list():
         (st.success if kind == "ok" else st.error)(msg)
     entries = history.all_entries()
     if not entries:
-        st.info("아직 내보낸 릴스가 없습니다. ③ 편집·내보내기에서 mp4를 내보내거나 캡컷 프로젝트를 만들면 여기에 남습니다.")
+        st.info("아직 내보낸 릴스가 없습니다. ② 편집·내보내기에서 mp4를 내보내거나 캡컷 프로젝트를 만들면 여기에 남습니다.")
         return
     datas = {d: _project_json(d) for d in {d for d, _ in entries}}
     names = sorted({Path(datas[d].get("source_video", d.name)).name for d in datas})
@@ -400,7 +399,7 @@ def cache_panel():
                     help=k.help, disabled=n == 0)
     n, size = u["exports"]
     st.caption(f"참고: 내보낸 결과물(exports) {n}개, {cache.human(size)} — 여기서는 지우지 않습니다. "
-               "필요 없는 영상은 '④ 제작 기록'의 폴더 버튼으로 열어 직접 지우세요.")
+               "필요 없는 영상은 '③ 제작 기록'의 폴더 버튼으로 열어 직접 지우세요.")
     picked = [k.key for k in cache.KINDS if S.get(f"cache_{k.key}") and u[k.key][0]]
     size = sum(u[k][1] for k in picked)
     if st.button(f"선택한 캐시 지우기 ({cache.human(size)})", type="primary", disabled=not picked):
@@ -413,7 +412,7 @@ def cache_panel():
 
 
 def page_history():
-    st.header("④ 제작 기록 · 정리")
+    st.header("③ 제작 기록 · 정리")
     t1, t2 = st.tabs(["🎬 제작 기록", "🧹 캐시 정리"])
     with t1:
         history_list()
@@ -444,10 +443,11 @@ with st.sidebar:
             os.startfile(project().dir)
 
     st.divider()
-    S.setdefault("page", PAGES[0])
+    if S.get("page") not in PAGES:                      # 예전 단계 이름이 남아 있으면 첫 단계로
+        S.page = PAGES[0]
     st.radio("단계", PAGES, key="page")
 
-if S.page == PAGES[3]:
+if S.page == P_HIST:
     page_history()
     st.stop()
 
@@ -461,93 +461,129 @@ duration = pj.duration
 missing_files_panel()
 
 
-# ── ① 무음 컷 ─────────────────────────────────────────────────────
+# ── 템포(마 제거): 릴스마다 ─────────────────────────────────────────
 
-def page_silence():
-    st.header("① 무음(\"마\") 컷")
-    sp = silence.SilenceParams(**pj.silence_params) if pj.silence_params else silence.SilenceParams()
-    c1, c2, c3, c4 = st.columns([1.2, 1, 1, 1])
-    relative = c1.toggle("말소리 기준", value=sp.relative,
-                         help="켜면 '평소 말소리보다 몇 dB 낮으면 무음'으로 판단합니다. 영상마다 다시 맞출 필요가 적습니다.")
-    thr = c2.slider("무음 기준 (dB)", -60.0, -10.0, float(sp.threshold_db), 1.0,
-                    help="이 값보다 조용하면 무음." + (" 상대값: 말소리 대비." if relative else " 절대값(dBFS)."))
-    min_sil = c3.slider("최소 무음 길이 (초)", 0.1, 3.0, float(sp.min_silence), 0.05)
-    pad = c4.slider("앞뒤 여유 (초)", 0.0, 0.5, float(sp.padding), 0.01)
-    sp = silence.SilenceParams(thr, relative, min_sil, pad)
+TEMPO_ORDER = ["natural", "fast", "faster", "custom"]
+TEMPO_LABELS = {**{k: v["label"] for k, v in tempo.PRESETS.items()}, "custom": "직접 조절"}
 
-    t0 = time.perf_counter()
-    found = silence.detect_from_curve(curve, sp)
-    abs_thr = silence.absolute_threshold(curve, sp)
-    disabled = {tuple(c) for c in pj.disabled_cuts}
-    enabled = [c for c in found if tuple(cut_key(c)) not in disabled]
-    pj.silence_params = sp.to_dict()
-    pj.cuts = [cut_key(c) for c in enabled]
+
+def get_clip(sel: str) -> dict:
+    return next((h for h in pj.highlights if h.get("id") == sel), pj.custom_clip)
+
+
+def clip_tempo(clip: dict):
+    """이 릴스의 템포 설정. None = 예전 방식(① 무음 컷 단계에서 정한 전체 컷 pj.cuts를 그대로 씀)."""
+    if clip.get("tempo"):
+        return tempo.Tempo.from_dict(clip["tempo"])
+    if pj.cuts:
+        return None
+    return tempo.Tempo.from_preset(tempo.DEFAULT_PRESET)
+
+
+def clip_cuts(clip: dict, seg_s: float, seg_e: float):
+    """(이 릴스에 적용할 컷 전체, 그중 자동으로 자른 마) — 모두 원본 기준."""
+    t = clip_tempo(clip)
+    auto = [tuple(c) for c in pj.cuts] if t is None else \
+        tempo.reel_cuts(curve, active_subs(), seg_s, seg_e, t)
+    return merge_cuts(list(auto) + [tuple(c) for c in pj.manual_cuts]), list(auto)
+
+
+def _tempo_changed(sel: str, t):
+    get_clip(sel)["tempo"] = t.to_dict()
     save()
-    elapsed = time.perf_counter() - t0
-
-    cut_sec = total_cut(enabled)
-    st.markdown(f"**총 {len(enabled)}개 컷**, {fmt_dur(duration)} → {fmt_dur(duration - cut_sec)} "
-                f"(**{(cut_sec / duration * 100 if duration else 0):.1f}% 단축**)  ·  "
-                f"기준 {abs_thr:.1f} dBFS (말소리 {waveform.speech_level(curve):.1f} dBFS)  ·  계산 {elapsed * 1000:.0f}ms")
-
-    # 파형 + 잘릴 구간(빨간 띠)
-    t, db = waveform.envelope(curve)
-    fig = go.Figure()
-    ymin = max(-80.0, float(db.min()) if len(db) else -80.0)
-    if enabled:
-        xs, ys = [], []
-        for a, b in enabled:
-            xs += [a, a, b, b, None]
-            ys += [ymin, 0, 0, ymin, None]
-        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="none", fillcolor="rgba(230,40,40,0.35)",
-                                 name="잘릴 구간", hoverinfo="skip"))
-    if pj.manual_cuts:
-        xs, ys = [], []
-        for a, b in pj.manual_cuts:
-            xs += [a, a, b, b, None]
-            ys += [ymin, 0, 0, ymin, None]
-        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="none", fillcolor="rgba(245,158,11,0.35)",
-                                 name="직접 삭제", hoverinfo="skip"))
-    fig.add_trace(go.Scatter(x=t, y=db, mode="lines", line=dict(width=1, color="#3b82f6"), name="음량(dB)"))
-    fig.add_hline(y=abs_thr, line_dash="dash", line_color="#888", annotation_text="무음 기준")
-    fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="원본 시간(초)",
-                      yaxis=dict(range=[ymin, 0], title="dBFS"), legend=dict(orientation="h", y=1.1))
-    st.plotly_chart(fig, width="stretch")
-
-    st.caption("⚠️ 배경음악·소음이 깔린 영상에서는 데시벨 방식이 잘 맞지 않습니다. "
-               "\"어…\", \"음…\" 같은 군말은 소리가 있어서 잡지 못합니다. (Phase 6에서 목소리 감지·군말 컷 추가 예정)")
-
-    with st.expander(f"개별 컷 켜기/끄기 ({len(found)}개)"):
-        if found:
-            rows = [{"사용": tuple(cut_key(c)) not in disabled, "시작": short_time(c[0]),
-                     "끝": short_time(c[1]), "길이(초)": round(c[1] - c[0], 2)} for c in found]
-            edited = st.data_editor(rows, hide_index=True, width="stretch",
-                                    disabled=["시작", "끝", "길이(초)"], key=f"cut_table_{hash(tuple(found))}")
-            keys = {tuple(cut_key(c)) for c in found}
-            new_disabled = [cut_key(c) for c, r in zip(found, edited) if not r["사용"]]
-            cur_disabled = [list(d) for d in pj.disabled_cuts if tuple(d) in keys]
-            if sorted(new_disabled) != sorted(cur_disabled):
-                pj.disabled_cuts = [d for d in pj.disabled_cuts if tuple(d) not in keys] + new_disabled
-                save()
-                st.rerun()
-        else:
-            st.write("검출된 컷이 없습니다.")
-
-    with st.expander("ffmpeg silencedetect로 검증"):
-        st.caption("같은 기준(절대 dB, 최소 길이)으로 ffmpeg를 직접 돌려 패딩 전 무음 구간을 비교합니다.")
-        if st.button("검증 실행"):
-            try:
-                with st.spinner("ffmpeg 분석 중…"):
-                    ref = silence.detect_ffmpeg(Path(pj.source_video), round(abs_thr, 1), sp.min_silence, duration)
-                mine = silence.raw_silences(curve, abs_thr, sp.min_silence)
-                st.write(f"ffmpeg: {len(ref)}개 / 음량 곡선: {len(mine)}개")
-                diff = [(a, b) for a, b in zip(ref, mine) if abs(a[0] - b[0]) > 0.05 or abs(a[1] - b[1]) > 0.05]
-                st.write("시간 차이 0.05초 초과:", len(diff) if len(ref) == len(mine) else "개수가 다름")
-            except FFmpegError as e:
-                show_ffmpeg_error(e)
+    S.pop("preview", None)
+    S.tempo_ver = S.get("tempo_ver", 0) + 1            # 슬라이더를 새 값으로 다시 그림
 
 
-# ── ② 릴스 추천 ───────────────────────────────────────────────────
+def _tempo_preset(sel: str, key: str):
+    name = S.get(key)
+    if name and name != "custom":
+        _tempo_changed(sel, tempo.Tempo.from_preset(name))
+
+
+def _tempo_custom(sel: str, keys: dict):
+    vals = {f: S.get(k) for f, k in keys.items()}
+    _tempo_changed(sel, tempo.Tempo(preset="custom", **vals))
+
+
+def _cut_trace(fig, cuts, ymin, color, name):
+    xs, ys = [], []
+    for a, b in cuts:
+        xs += [a, a, b, b, None]
+        ys += [ymin, 0, 0, ymin, None]
+    if xs:
+        fig.add_trace(go.Scatter(x=xs, y=ys, fill="toself", mode="none", fillcolor=color, name=name, hoverinfo="skip"))
+
+
+def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
+    """⚡ 템포: 자막을 다 고친 뒤 마지막에 마(말 없는 틈)를 얼마나 자를지 정한다. 이 릴스에만 적용."""
+    st.subheader("⚡ 템포 — 마(말 없는 틈) 제거")
+    st.caption("자막을 다 고친 뒤 마지막에 정하세요. 소리가 작은 부분에 더해 **자막과 자막 사이 빈 틈**을 자막 시간으로 "
+               "잘라 촘촘하고 빠르게 만듭니다. 이 릴스에만 적용됩니다.")
+    t = clip_tempo(clip)
+    ver = S.get("tempo_ver", 0)
+    if t is None:
+        st.info("이 릴스는 예전 방식(전체 영상에 같은 기준으로 자른 무음 컷)을 쓰고 있습니다. "
+                "아래에서 세기를 고르면 이 릴스만의 템포로 바뀝니다.")
+    pk = f"tempo_preset_{sel}_{ver}"
+    st.segmented_control("세기", TEMPO_ORDER, default=None if t is None else t.preset, key=pk,
+                         format_func=TEMPO_LABELS.get, on_change=_tempo_preset, args=(sel, pk))
+    cur = t or tempo.Tempo.from_preset("natural")
+    with st.expander("직접 조절", expanded=t is not None and t.preset == "custom"):
+        keys = {f: f"tempo_{f}_{sel}_{ver}" for f in ("threshold_db", "min_silence", "padding", "sub_gaps",
+                                                      "gap_min", "gap_pad")}
+        cb = dict(on_change=_tempo_custom, args=(sel, keys))
+        c1, c2 = st.columns(2)
+        c1.markdown("**소리 크기 기준**")
+        c1.slider("무음 기준 (말소리보다 dB 낮으면)", -40.0, -10.0, float(cur.threshold_db), 1.0,
+                  key=keys["threshold_db"], **cb)
+        c1.slider("최소 무음 길이 (초)", 0.1, 2.0, float(cur.min_silence), 0.05, key=keys["min_silence"], **cb)
+        c1.slider("무음 앞뒤 여유 (초)", 0.0, 0.3, float(cur.padding), 0.01, key=keys["padding"], **cb)
+        c2.markdown("**자막 사이 빈 틈**")
+        c2.toggle("자막 사이 틈도 자르기", bool(cur.sub_gaps), key=keys["sub_gaps"], **cb)
+        c2.slider("자막 앞뒤 여유 (초)", 0.0, 0.3, float(cur.gap_pad), 0.01, key=keys["gap_pad"], **cb,
+                  help="말머리·말끝이 잘리면 늘리세요.")
+        c2.slider("이보다 짧은 틈은 남김 (초)", 0.05, 1.0, float(cur.gap_min), 0.05, key=keys["gap_min"], **cb)
+
+    cuts, auto = clip_cuts(clip, seg_s, seg_e)
+
+    def inside(cs):
+        return sum(min(b, seg_e) - max(a, seg_s) for a, b in merge_cuts(tuple(c) for c in cs) if b > seg_s and a < seg_e)
+    seg_len = seg_e - seg_s
+    cut_auto, cut_all = inside(auto), inside(cuts)
+    n_auto = sum(1 for a, b in merge_cuts(tuple(c) for c in auto) if b > seg_s and a < seg_e)
+    st.markdown(f"구간 {seg_len:.1f}초 → 마 제거 **{cut_auto:.1f}초**({n_auto}곳)"
+                + (f" + 직접 삭제 {cut_all - cut_auto:.1f}초" if cut_all - cut_auto > 0.05 else "")
+                + f" → **{seg_len - cut_all:.1f}초** ({cut_all / seg_len * 100 if seg_len else 0:.0f}% 짧아짐, 배속 전)")
+
+    # 이 구간 파형 + 잘리는 곳
+    a, b = int(seg_s / waveform.HOP), int(seg_e / waveform.HOP) + 1
+    part = curve[a:b]
+    if len(part):
+        step = max(1, len(part) // 1500)
+        db = part[: len(part) // step * step].reshape(-1, step).max(axis=1) if step > 1 else part
+        ts = seg_s + np.arange(len(db)) * step * waveform.HOP
+        ymin = max(-80.0, float(db.min()))
+        fig = go.Figure()
+        manual = [c for c in pj.manual_cuts if c[1] > seg_s and c[0] < seg_e]
+        _cut_trace(fig, [c for c in auto if c[1] > seg_s and c[0] < seg_e], ymin, "rgba(230,40,40,0.35)", "마 제거")
+        _cut_trace(fig, manual, ymin, "rgba(245,158,11,0.35)", "직접 삭제")
+        fig.add_trace(go.Scatter(x=ts, y=db, mode="lines", line=dict(width=1, color="#3b82f6"), name="음량"))
+        subs_in = [x for x in active_subs() if x[1] > seg_s and x[0] < seg_e]
+        if subs_in:
+            fig.add_trace(go.Scatter(x=[v for x in subs_in for v in (x[0], x[1], None)],
+                                     y=[-3, -3, None] * len(subs_in), mode="lines", name="자막",
+                                     line=dict(width=6, color="rgba(34,160,107,0.8)"),
+                                     hovertext=[x[2] for x in subs_in for _ in range(3)], hoverinfo="text"))
+        fig.update_layout(height=220, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="원본 시간(초)",
+                          yaxis=dict(range=[ymin, 0], title="dB"), legend=dict(orientation="h", y=1.15))
+        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    st.caption("빨간 띠 = 잘리는 마, 초록 막대 = 자막. 결과는 아래 **미리보기 만들기**로 확인하세요. "
+               "⚠️ 자막이 없는 말(웃음·감탄사 등)은 '자막 사이 틈'으로 함께 잘릴 수 있습니다 — 그럴 땐 그 틈 자르기를 끄거나 "
+               "'자연스럽게'를 고르세요.")
+
+
+# ── ① 릴스 추천 ───────────────────────────────────────────────────
 
 def render_cards():
     hls = pj.highlights
@@ -571,13 +607,13 @@ def render_cards():
             b1, b2 = st.columns([3, 1])
             b1.button("편집 열기 →", key=f"open_{h['id']}", on_click=open_editor, args=(h["id"],))
             with b2.popover("🗑 삭제"):
-                st.caption("목록에서 지웁니다. 내보낸 릴스는 ④ 제작 기록에서 되살릴 수 있습니다.")
+                st.caption("목록에서 지웁니다. 내보낸 릴스는 ③ 제작 기록에서 되살릴 수 있습니다.")
                 st.button("이 후보 삭제", key=f"del_{h['id']}", type="primary", on_click=delete_candidate, args=(h["id"],))
 
 
 def open_editor(hid):
     S.selected_hl = hid
-    S.page = PAGES[2]
+    S.page = P_EDIT
     S.pop("preview", None)
 
 
@@ -604,7 +640,7 @@ def apply_result(items, add: bool):
 
 
 def page_highlights():
-    st.header("② 릴스 후보 추천")
+    st.header("① 릴스 후보 추천")
     subs = [Sub(*x) for x in active_subs()]
     if not subs:
         st.warning("자막(SRT)이 없습니다. 왼쪽에서 브루 SRT를 지정하고 다시 불러오세요.")
@@ -627,7 +663,7 @@ def page_highlights():
         add = mode == "add"
         if not add:
             st.warning("지금 후보와 그 편집 내용(썸네일·엔딩·끼워넣기 등)이 목록에서 사라집니다. "
-                       "내보낸 릴스는 ④ 제작 기록의 '기록 당시 설정으로 열기'로 되살릴 수 있습니다.")
+                       "내보낸 릴스는 ③ 제작 기록의 '기록 당시 설정으로 열기'로 되살릴 수 있습니다.")
             ready = st.checkbox("확인했습니다. 모두 지우고 새로 받겠습니다.", key="hl_confirm")
     focus = st.text_input("원하는 주제·키워드 (선택)", key="hl_focus", placeholder="예: 육아, 게임, 학교 이야기",
                           help="적으면 그 주제와 관련된 구간을 우선해서 고릅니다.")
@@ -685,7 +721,7 @@ def page_highlights():
     render_cards()
 
 
-# ── ③ 편집·내보내기 ───────────────────────────────────────────────
+# ── ② 편집·내보내기 ───────────────────────────────────────────────
 
 STYLE_KEYS = [f.name for f in __import__("dataclasses").fields(SubtitleStyle)]
 
@@ -1074,7 +1110,7 @@ def speed_control(clip: dict):
 def media_panel(clip: dict, seg_s: float, seg_e: float):
     """구간 직접 삭제 / 끼워넣기 / 화면 덮기. 입력은 릴스 시간, 저장은 원본 시간."""
     st.subheader("영상 편집")
-    cuts = pj.all_cuts()
+    cuts, auto = clip_cuts(clip, seg_s, seg_e)
     inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
     speed_control(clip)
     plan = Plan(seg_s, seg_e, cuts, inserts, clip.get("speed", 1.0))
@@ -1082,10 +1118,10 @@ def media_panel(clip: dict, seg_s: float, seg_e: float):
     def inside(cs):
         return sum(min(b, seg_e) - max(a, seg_s) for a, b in merge_cuts(tuple(c) for c in cs)
                    if b > seg_s and a < seg_e)
-    sil, allc = inside(pj.cuts), inside(cuts)
+    sil, allc = inside(auto), inside(cuts)
     ending = Ending.from_dict(clip.get("ending"))
     e_add = ending.length if ending.active and ending.mode == "append" else 0.0
-    st.markdown(f"원본 구간 {seg_e - seg_s:.1f}초 − 무음 컷 {sil:.1f}초 − 직접 삭제 {allc - sil:.1f}초 "
+    st.markdown(f"원본 구간 {seg_e - seg_s:.1f}초 − 마 제거 {sil:.1f}초 − 직접 삭제 {allc - sil:.1f}초 "
                 f"+ 끼워넣기 {sum(x.length for x in inserts):.1f}초"
                 + (f" = {plan.length:.1f}초 ÷ 배속 {plan.speed:g}" if plan.speed != 1 else "")
                 + (f" + 엔딩 {e_add:.1f}초" if e_add else "")
@@ -1460,7 +1496,7 @@ def copy_as_candidate(sel, seg_s, seg_e):
 
 
 def page_edit():
-    st.header("③ 편집 · 내보내기")
+    st.header("② 편집 · 내보내기")
     hls = pj.highlights
     options = [h["id"] for h in hls] + ["__custom__"]
     names = {h["id"]: f"{h['title']} ({short_time(h['start'])}~{short_time(h['end'])})" for h in hls}
@@ -1497,7 +1533,7 @@ def page_edit():
         clip["start"], clip["end"] = round(seg_s, 3), round(seg_e, 3)
         save()
     media_panel(clip, seg_s, seg_e)
-    cuts = pj.all_cuts()
+    cuts = clip_cuts(clip, seg_s, seg_e)[0]
     inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
     plan = Plan(seg_s, seg_e, cuts, inserts, clip.get("speed", 1.0))
 
@@ -1524,6 +1560,7 @@ def page_edit():
     opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
                          hdr_tonemap=hdr_mode, speed=plan.speed)
     subtitle_editor(sel, seg_s, seg_e, plan, opts)
+    tempo_panel(clip, sel, seg_s, seg_e)                # 자막을 다 고친 뒤 마지막에 템포(마 제거)
     subs_t = active_subs()
     ending = ending_panel(clip, plan, sel)
     thumbnail_panel(clip, plan, sel, opts, seg_s, seg_e)
@@ -1569,7 +1606,7 @@ def page_edit():
             res = export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, out, opts,
                               progress=lambda x: bar.progress(x, f"내보내는 중… {x * 100:.0f}%"), **extra)
             bar.empty()
-            st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초) — ④ 제작 기록에 남겼습니다.")
+            st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초) — ③ 제작 기록에 남겼습니다.")
             S.last_export = str(res["mp4"])
             thumb = history.thumbnail_path(out)
             history.record(pj.dir, kind="mp4", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
@@ -1591,7 +1628,7 @@ def page_edit():
 def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, on_done=None):
     """캡컷 프로젝트(초안) 만들기 — 타임라인 그대로 옮겨 캡컷에서 계속 편집."""
     st.subheader("캡컷 프로젝트로 보내기")
-    st.caption("무음 컷·직접 삭제·끼워넣기·화면 덮기·배속을 캡컷 타임라인 그대로 만들고, 자막은 캡컷 텍스트로 넣습니다 "
+    st.caption("마 제거·직접 삭제·끼워넣기·화면 덮기·배속을 캡컷 타임라인 그대로 만들고, 자막은 캡컷 텍스트로 넣습니다 "
                "(캡컷에서 바로 고칠 수 있음). 자막 폰트는 캡컷 기본 폰트로 들어가며 크기·위치는 비슷하게 맞춥니다.")
     default = default_draft_dir()
     S.setdefault("capcut_dir", str(default) if default else "")
@@ -1612,4 +1649,4 @@ def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, on_done=None):
             st.error(str(e))
 
 
-{PAGES[0]: page_silence, PAGES[1]: page_highlights, PAGES[2]: page_edit}[S.page]()
+{P_REC: page_highlights, P_EDIT: page_edit}[S.page]()
