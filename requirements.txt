@@ -1,4 +1,4 @@
-streamlit>=1.36
+streamlit>=1.65,<2   # 1.65·1.66에서 확인. 오래된 버전이 깔려 있으면 새 화면 기능이 안 됨
 numpy>=1.24
 srt>=3.5
 jsonschema>=4.20

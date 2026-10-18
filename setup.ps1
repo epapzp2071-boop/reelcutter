@@ -1,6 +1,6 @@
 ﻿# ReelCutter 설치 스크립트 (Windows 10/11)
 # 새 컴퓨터에서 setup.bat을 더블클릭하면 이 스크립트가 실행된다. 여러 번 실행해도 안전하다(이미 있는 것은 건너뜀).
-#   1) Python 3.10+  2) ffmpeg  3) Claude Code  4) 파이썬 패키지  5) .env  6) Claude 로그인 확인
+#   1) Python 3.11+  2) ffmpeg  3) Claude Code  4) 파이썬 패키지  5) .env  6) Claude 로그인 확인
 param([switch]$SkipLoginCheck)   # 점검용: 실제 Claude 호출(구독 사용량) 없이 실행
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -33,13 +33,13 @@ function Winget-Install($id, $name) {
 }
 
 function Find-Python {
-    # Microsoft Store 가짜 python(WindowsApps)은 제외하고, 실제로 실행되는 3.10 이상만 인정
+    # Microsoft Store 가짜 python(WindowsApps)은 제외하고, 실제로 실행되는 3.11 이상만 인정 (확인한 버전)
     foreach ($cmd in @("python", "py")) {
         $c = Get-Command $cmd -ErrorAction SilentlyContinue
         if (-not $c -or $c.Source -like "*WindowsApps*") { continue }
         try {
             $v = & $cmd -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-            if ($v -and [version]$v -ge [version]"3.10") { return $cmd }
+            if ($v -and [version]$v -ge [version]"3.11") { return $cmd }
         } catch { }
     }
     return $null
@@ -57,7 +57,7 @@ Write-Host "ReelCutter 설치를 시작합니다. 폴더: $Root" -ForegroundColo
 Refresh-Path
 
 # 1) Python
-Step "1/6 Python 3.10 이상"
+Step "1/6 Python 3.11 이상"
 $py = Find-Python
 if (-not $py) {
     if (Winget-Install "Python.Python.3.11" "Python 3.11") { $py = Find-Python }
