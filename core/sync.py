@@ -29,8 +29,8 @@ def detect_cloud_folders() -> list[tuple[str, Path]]:
         if os.environ.get(env):
             add(label, os.environ[env])
     home = Path.home()
-    for name, label in (("Dropbox", "Dropbox"), ("Google Drive", "Google Drive"), ("MYBOX", "네이버 MYBOX"),
-                        ("iCloudDrive", "iCloud Drive")):
+    for name, label in (("Dropbox", "Dropbox"), ("Google Drive", "Google Drive"), ("My Drive", "Google Drive"),
+                        ("내 드라이브", "Google Drive"), ("MYBOX", "네이버 MYBOX"), ("iCloudDrive", "iCloud Drive")):
         add(label, home / name)
     for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":           # 구글 드라이브(데스크톱)는 가상 드라이브(G: 등)로 붙는다
         for sub in ("내 드라이브", "My Drive"):
@@ -67,11 +67,13 @@ def _load(d: Path) -> Project:
     return Project(**known, name=d.name)
 
 
-def external_files(d: Path) -> list[Path]:
-    """이 프로젝트가 쓰는, 프로젝트 폴더 밖의 파일(원본 영상·SRT·끼워넣기 등) 중 이 PC에 있는 것."""
+def external_files(d: Path, include_source: bool = True) -> list[Path]:
+    """이 프로젝트가 쓰는, 프로젝트 폴더 밖의 파일(원본 영상·SRT·끼워넣기 등) 중 이 PC에 있는 것.
+    include_source=False면 원본 영상은 뺀다 (용량이 커서 클라우드에 안 올릴 때)."""
     pj = _load(d)
     src = locate_source(pj.source_video)
-    refs = ([src] if src else []) + [Path(p) for _, p, _ in pj.file_refs()]
+    refs = ([src] if src and include_source else []) + [Path(p) for _, p, _ in pj.file_refs()
+                                                        if not (src and _norm(p) == _norm(src))]
     win_fonts = _norm(Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts")   # 윈도우 기본 폰트는 어느 PC에나 있음
     out, seen = [], set()
     for f in refs:
@@ -96,7 +98,7 @@ def free_space(path: Path) -> int:
     return shutil.disk_usage(p).free
 
 
-def plan(src_ws: Path, dst_ws: Path, with_media: bool, names=None) -> dict:
+def plan(src_ws: Path, dst_ws: Path, with_media: bool, names=None, include_source: bool = True) -> dict:
     """옮기기 전 미리 보기: 프로젝트별 상태(copy | exists)·크기. names: 옮길 프로젝트(None이면 전부)."""
     rows, work, media = [], 0, 0
     for d in _projects(src_ws):
@@ -104,7 +106,7 @@ def plan(src_ws: Path, dst_ws: Path, with_media: bool, names=None) -> dict:
             continue
         exists = (Path(dst_ws) / d.name / "project.json").exists()
         w = _work_size(d)
-        m = sum(f.stat().st_size for f in external_files(d)) if with_media else 0
+        m = sum(f.stat().st_size for f in external_files(d, include_source)) if with_media else 0
         rows.append({"name": d.name, "status": "exists" if exists else "copy", "work": w, "media": m})
         if not exists:
             work, media = work + w, media + m
@@ -126,12 +128,13 @@ def _rewrite(obj, mapping: dict, old_dir: str, new_dir: str):
     return obj
 
 
-def copy_workspace(src_ws: Path, dst_ws: Path, with_media: bool, progress=None, names=None) -> dict:
+def copy_workspace(src_ws: Path, dst_ws: Path, with_media: bool, progress=None, names=None,
+                   include_source: bool = True) -> dict:
     """작업물을 클라우드 위치로 복사(원래 것은 그대로). 이미 있는 프로젝트는 건너뛴다(다른 PC의 작업을 덮어쓰지 않게).
     progress(완료 바이트, 전체 바이트, 지금 파일 이름). 반환: {"copied": [...], "skipped": [...], "media": 파일 수}."""
     src_ws, dst_ws = Path(src_ws), Path(dst_ws)
     dst_ws.mkdir(parents=True, exist_ok=True)
-    p = plan(src_ws, dst_ws, with_media, names)
+    p = plan(src_ws, dst_ws, with_media, names, include_source)
     total, done = p["work_bytes"] + p["media_bytes"], 0
     if total > free_space(dst_ws) - 1024 ** 3:          # 1GB는 남겨 둔다
         raise OSError(f"클라우드 폴더가 있는 드라이브에 공간이 부족합니다 (필요 {total / 1024 ** 3:.1f}GB).")
@@ -161,7 +164,7 @@ def copy_workspace(src_ws: Path, dst_ws: Path, with_media: bool, progress=None, 
         if with_media:
             mdir = dst_ws.parent / MEDIA_DIR / d.name
             mdir.mkdir(parents=True, exist_ok=True)
-            for f in external_files(d):
+            for f in external_files(d, include_source):
                 target, n = mdir / f.name, 2
                 while target.exists() and target.stat().st_size != f.stat().st_size:   # 이름만 같은 다른 파일
                     target = mdir / f"{f.stem} ({n}){f.suffix}"

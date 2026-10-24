@@ -130,3 +130,28 @@ def test_select_projects_and_space_check(env, monkeypatch):
     with pytest.raises(OSError, match="공간이 부족"):
         sync.copy_workspace(env["local"], dst, True)
     assert not (dst / "원본 영상").exists()
+
+
+def test_copy_without_source_video(env, monkeypatch):
+    """원본 영상만 빼고 옮기기: 다른 PC에서는 원본을 직접 골라 이어서 작업."""
+    dst = sync.sync_workspace(env["cloud"])
+    p = sync.plan(env["local"], dst, True, include_source=False)
+    assert p["media_bytes"] == 300 + os.path.getsize(env["pj"].subtitles_srt)           # 인트로 + SRT (원본 1000 제외)
+    rep = sync.copy_workspace(env["local"], dst, True, include_source=False)
+    assert rep["media"] == 2
+    media = env["cloud"] / "ReelCutter" / "원본" / "원본 영상"
+    assert sorted(f.name for f in media.iterdir()) == ["원본 영상.srt", "인트로.mp4"]
+    data = json.loads((dst / "원본 영상" / "project.json").read_text(encoding="utf-8"))
+    assert data["source_video"] == str(env["media"] / "원본 영상.mp4")                  # 원본 경로는 그대로
+    # 다른 PC: 원본은 사용자가 다른 곳에 둔 같은 파일을 고른다 → 이름·크기로 이어받고 자막·자료는 클라우드에서
+    pc2_video = env["tmp"] / "외장하드" / "원본 영상.mp4"
+    pc2_video.parent.mkdir()
+    pc2_video.write_bytes(b"v" * 1000)
+    import shutil
+    shutil.rmtree(env["media"])
+    monkeypatch.setenv(paths.WORKSPACE_KEY, str(dst))
+    monkeypatch.delenv(paths.CACHE_KEY)
+    assert project.list_projects()[0]["found"] is None                                 # 목록에는 '원본 없음'
+    pj2 = Project.for_video(pc2_video)
+    assert pj2.dir == dst / "원본 영상" and pj2.missing_files() == []
+    assert pj2.subtitles_srt == str(media / "원본 영상.srt")

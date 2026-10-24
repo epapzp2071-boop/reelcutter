@@ -458,16 +458,20 @@ def cloud_panel():
         if dst.resolve() == cur.resolve():
             st.success("이미 이 클라우드 위치를 쓰고 있습니다.")
         else:
-            with_media = st.checkbox("원본 영상·SRT·끼워넣기·덮기 자료도 함께 복사 (권장)", True, key="cloud_media",
-                                     help=f"'{dst.parent / sync.MEDIA_DIR}' 아래에 프로젝트별로 복사합니다. 다른 PC에서 원본을 "
-                                          "따로 옮길 필요가 없습니다. 영상이 크면 업로드에 시간이 걸립니다.")
+            media_mode = st.radio(
+                "함께 옮길 자료", ["no_video", "all", "none"], key="cloud_media", horizontal=True,
+                format_func={"no_video": "원본 영상만 빼고 자막·끼워넣기·폰트 등 (권장)", "all": "원본 영상까지 모두",
+                             "none": "작업물만"}.get,
+                help=f"자료는 '{dst.parent / sync.MEDIA_DIR}' 아래에 프로젝트별로 복사합니다. 원본 영상은 용량이 커서(작업마다 수 GB) "
+                     "빼는 것을 권장합니다 — 다른 PC에서는 같은 원본 영상을 '원본 영상 찾아보기'로 고르면 이어집니다.")
+            with_media, include_source = media_mode != "none", media_mode == "all"
             all_names = [d.name for d in sorted(cur.iterdir()) if (d / "project.json").is_file()] if cur.is_dir() else []
             names = st.multiselect("옮길 작업", all_names, default=all_names, key="cloud_names",
                                    help="원본 영상은 용량이 커서, 지금 작업 중인 것만 골라 옮기는 것도 좋습니다. "
                                         "고르지 않은 작업은 이 PC의 원래 위치에 남습니다(위치를 바꾸면 목록에서 안 보임).")
-            pl = sync.plan(cur, dst, with_media, names)
+            pl = sync.plan(cur, dst, with_media, names, include_source)
             rows = [{"작업": r["name"], "상태": "복사" if r["status"] == "copy" else "이미 클라우드에 있음(건너뜀)",
-                     "작업물": cache.human(r["work"]), "원본 자료": cache.human(r["media"]) if with_media else "-"}
+                     "작업물": cache.human(r["work"]), "자료": cache.human(r["media"]) if with_media else "-"}
                     for r in pl["projects"]]
             if rows:
                 st.dataframe(rows, hide_index=True, width="stretch")
@@ -484,7 +488,7 @@ def cloud_panel():
                          disabled=short or not names):
                 bar = st.progress(0.0, "복사 중…")
                 try:
-                    rep = sync.copy_workspace(cur, dst, with_media, names=names,
+                    rep = sync.copy_workspace(cur, dst, with_media, names=names, include_source=include_source,
                                               progress=lambda d_, t_, n_: bar.progress(min(1.0, d_ / t_), f"복사 중… {n_}"))
                 except OSError as e:
                     bar.empty()
@@ -498,7 +502,7 @@ def cloud_panel():
                     if f.exists() and not (paths.cache_root() / name / "loudness.npy").exists():
                         (paths.cache_root() / name).mkdir(parents=True, exist_ok=True)
                         shutil.copy2(f, paths.cache_root() / name / "loudness.npy")
-                S.cloud_msg = (f"복사 완료: 작업 {len(rep['copied'])}개" + (f", 원본 자료 {rep['media']}개" if with_media else "")
+                S.cloud_msg = (f"복사 완료: 작업 {len(rep['copied'])}개" + (f", 자료 {rep['media']}개" if with_media else "")
                                + (f" (이미 있던 {len(rep['skipped'])}개는 건너뜀)" if rep["skipped"] else "")
                                + ". 이제부터 작업은 클라우드에 저장됩니다. 클라우드 앱에서 업로드가 끝날 때까지 기다린 뒤 다른 PC에서 여세요.")
                 st.rerun()
@@ -555,8 +559,10 @@ with st.sidebar:
             pick = st.selectbox("작업", list(names), key="proj_pick", label_visibility="collapsed",
                                 format_func=lambda n: n + ("" if names[n]["found"] else "  (원본 없음)"))
             st.button("이 작업 열기", width="stretch", on_click=open_project, args=(names[pick],),
-                      disabled=not names[pick]["found"],
-                      help=None if names[pick]["found"] else f"이 PC에서 원본 영상을 찾지 못했습니다: {names[pick]['source']}")
+                      disabled=not names[pick]["found"])
+            if not names[pick]["found"]:
+                st.caption(f"이 PC에서 원본 영상 '{Path(names[pick]['source']).name}'을 찾지 못했습니다. 위의 "
+                           "**원본 영상 찾아보기**로 같은 영상을 고르고 **불러오기**를 누르면 이 작업이 이어집니다.")
     st.caption(("☁️ 작업 저장: " if paths.is_custom_workspace() else "작업 저장: ") + f"`{paths.workspace()}`")
     if S.get("load_msg"):
         kind, msg = S.load_msg
