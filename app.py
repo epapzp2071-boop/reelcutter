@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -14,11 +15,11 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-from core import cache, ffmpeg_utils, highlights, history, sub_edit, tempo, waveform
+from core import cache, ffmpeg_utils, highlights, history, paths, sub_edit, sync, tempo, waveform
 from core.export import ExportOptions, audio_clip, export_clip, preview_options, render_style_frame
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
-from core.project import Project
+from core.project import Project, list_projects, locate_source
 from core.project import load_default_style, same_file, save_default_style
 from core.style import SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
@@ -104,6 +105,12 @@ def active_subs() -> list[tuple]:
     return project().subtitles(S.get("subs", [])) if project() else []
 
 
+def open_project(item: dict):
+    """작업 목록에서 열기 (원본 경로는 이 PC 기준으로 다시 찾은 것)."""
+    S.video_path, S.srt_path = str(item["found"]), ""
+    load_project()
+
+
 def load_project():
     """불러오기 버튼 콜백 (위젯이 그려지기 전에 실행되므로 입력칸 값을 바꿀 수 있다)."""
     vp = Path(S.video_path.strip().strip('"'))
@@ -115,7 +122,7 @@ def load_project():
             pj = Project.for_video(vp)
             info = ffmpeg_utils.media_info(vp)
             pj.duration = info["duration"]
-            curve = waveform.load_or_compute(vp, pj.dir)
+            curve = waveform.load_or_compute(vp, pj.cache_dir)
         srt_in = S.srt_path.strip().strip('"')
         if srt_in:
             sp = Path(srt_in)
@@ -131,11 +138,15 @@ def load_project():
         return
     for k in ("hl_error", "selected_hl", "preview", "last_export", "sty_loaded"):
         S.pop(k, None)
+    other = pj.other_editor()                           # 저장하기 전에 확인 (저장하면 이 PC로 바뀜)
     S.project, S.info, S.curve, S.subs = pj, info, curve, subs
     pj.save()
     msg = f"불러옴: {vp.name} ({fmt_dur(info['duration'])}, 자막 {len(subs)}줄)"
-    if pj.moved_from:
-        msg += f"\n\n다른 위치의 작업을 이어받았습니다. 파일 경로 {pj.relocated}개를 새 위치로 고쳤습니다."
+    if pj.moved_from or pj.relocated:
+        msg += f"\n\n다른 위치·다른 PC의 작업을 이어받았습니다. 파일 경로 {pj.relocated}개를 이 PC 위치로 고쳤습니다."
+    if other:
+        msg += (f"\n\n⚠️ 방금 전(15분 안)에 다른 컴퓨터({other})에서 이 작업을 저장했습니다. 두 컴퓨터에서 동시에 고치면 "
+                "한쪽 내용이 사라질 수 있으니, 다른 컴퓨터의 프로그램을 끄고 클라우드 동기화가 끝난 뒤 작업하세요.")
     S.load_msg = ("ok", msg)
 
 
@@ -154,7 +165,7 @@ def fix_font_path(pj: Project):
     if not ff or Path(ff).is_file():
         return
     with st.spinner("이 PC의 폰트 목록을 읽는 중… (처음 한 번만)"):
-        fonts = list_fonts(ROOT / "workspace" / "fonts_cache.json", hangul_only=False)
+        fonts = list_fonts(paths.cache_root() / "fonts_cache.json", hangul_only=False)
     match = next((f for f in fonts if f["name"] == st_.get("font_name")), None)
     st_["font_file"] = match["file"] if match else None
     if not match:
@@ -255,7 +266,8 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
     d = Path(project_dir)
     if not (project() and project().dir.resolve() == d.resolve()):
         src = _project_json(d).get("source_video", "")
-        S.video_path, S.srt_path = src, ""
+        found = locate_source(src)                      # 다른 PC면 클라우드 폴더 기준으로 다시 찾는다
+        S.video_path, S.srt_path = str(found or src), ""
         load_project()
         if not (project() and project().dir.resolve() == d.resolve()):
             S.hist_msg = ("error", f"원본 영상을 열 수 없습니다: {src}\n\n원본 위치가 바뀌었다면 왼쪽에서 그 영상을 직접 불러온 뒤 다시 누르세요.")
@@ -320,8 +332,8 @@ def clip_summary(clip: dict) -> str:
 
 def history_list():
     if not S.get("hist_backfilled"):                    # 기록 기능 이전에 내보낸 영상도 목록에 넣는다 (한 번만)
-        for d in [x for x in history.WORKSPACE.iterdir() if (x / "project.json").is_file()] \
-                if history.WORKSPACE.is_dir() else []:
+        ws = paths.workspace()
+        for d in [x for x in ws.iterdir() if (x / "project.json").is_file()] if ws.is_dir() else []:
             history.backfill(d)
         S.hist_backfilled = True
     if S.get("hist_msg"):
@@ -411,13 +423,116 @@ def cache_panel():
         st.success(S.pop("cache_msg"))
 
 
+def _set_workspace(ws):
+    paths.save_env(paths.WORKSPACE_KEY, str(ws) if ws else None)
+    for k in ("project", "info", "curve", "subs", "selected_hl", "preview", "sty_loaded", "hist_backfilled"):
+        S.pop(k, None)                                  # 새 위치의 작업을 다시 불러오게
+
+
+def cloud_panel():
+    """작업물을 클라우드 동기화 폴더로 옮기기 / 다른 PC에서 같은 폴더 연결하기."""
+    cur = paths.workspace()
+    st.markdown(f"**지금 작업 저장 위치**: `{cur}`" + (" (☁️ 클라우드)" if paths.is_custom_workspace() else " (이 PC의 프로그램 폴더)"))
+    st.caption("원드라이브·구글 드라이브·드롭박스처럼 **PC에 동기화 폴더가 생기는 클라우드**를 씁니다. 작업물(후보·자막 편집·제작 기록·"
+               "내보낸 영상·녹음)을 그 폴더에 두면 다른 PC에서 같은 폴더를 연결해 이어서 작업할 수 있습니다. "
+               "미리보기 같은 캐시는 PC마다 따로 만들어 클라우드 용량을 쓰지 않습니다.")
+    found = sync.detect_cloud_folders()
+    opts = [str(p) for _, p in found]
+    labels = {str(p): f"{n} — {p}" for n, p in found}
+    c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+    if opts:
+        S.setdefault("cloud_folder", opts[0])
+    c2.button("다른 폴더 선택…", width="stretch", on_click=lambda: S.update(cloud_folder=pick_folder() or S.get("cloud_folder", "")))
+    folder = c1.text_input("클라우드 폴더", key="cloud_folder", placeholder="예: C:\\Users\\나\\OneDrive",
+                           help="찾은 클라우드: " + (", ".join(labels.values()) if labels else "없음 — 직접 고르세요"))
+    if not folder.strip():
+        st.info("이 PC에서 클라우드 동기화 폴더를 찾지 못했습니다. 원드라이브(윈도우에 기본 포함)나 구글 드라이브 데스크톱을 설치·로그인한 뒤 "
+                "그 폴더를 고르세요.")
+        return
+    dst = sync.sync_workspace(Path(folder.strip().strip('"')))
+    st.markdown(f"클라우드 작업 위치: `{dst}`")
+    there = [d.name for d in dst.iterdir() if (d / "project.json").is_file()] if dst.is_dir() else []
+
+    t1, t2 = st.tabs(["⬆️ 이 PC의 작업을 클라우드로 옮기기", "🔗 이미 클라우드에 있는 작업 연결 (다른 PC)"])
+    with t1:
+        if dst.resolve() == cur.resolve():
+            st.success("이미 이 클라우드 위치를 쓰고 있습니다.")
+        else:
+            with_media = st.checkbox("원본 영상·SRT·끼워넣기·덮기 자료도 함께 복사 (권장)", True, key="cloud_media",
+                                     help=f"'{dst.parent / sync.MEDIA_DIR}' 아래에 프로젝트별로 복사합니다. 다른 PC에서 원본을 "
+                                          "따로 옮길 필요가 없습니다. 영상이 크면 업로드에 시간이 걸립니다.")
+            all_names = [d.name for d in sorted(cur.iterdir()) if (d / "project.json").is_file()] if cur.is_dir() else []
+            names = st.multiselect("옮길 작업", all_names, default=all_names, key="cloud_names",
+                                   help="원본 영상은 용량이 커서, 지금 작업 중인 것만 골라 옮기는 것도 좋습니다. "
+                                        "고르지 않은 작업은 이 PC의 원래 위치에 남습니다(위치를 바꾸면 목록에서 안 보임).")
+            pl = sync.plan(cur, dst, with_media, names)
+            rows = [{"작업": r["name"], "상태": "복사" if r["status"] == "copy" else "이미 클라우드에 있음(건너뜀)",
+                     "작업물": cache.human(r["work"]), "원본 자료": cache.human(r["media"]) if with_media else "-"}
+                    for r in pl["projects"]]
+            if rows:
+                st.dataframe(rows, hide_index=True, width="stretch")
+            total = pl["work_bytes"] + pl["media_bytes"]
+            free = sync.free_space(dst)
+            st.caption(f"복사할 양: **{cache.human(total)}** · 클라우드 폴더 드라이브 남은 공간: {cache.human(free)}. "
+                       f"원래 작업 폴더(`{cur}`)는 지우지 않고 그대로 둡니다. "
+                       "클라우드 요금제 용량도 확인하세요(원드라이브 무료 5GB, Microsoft 365 1TB).")
+            short = total > free - 1024 ** 3
+            if short:
+                st.error("이 드라이브에 공간이 부족합니다. 옮길 작업을 줄이거나 '원본 영상도 함께 복사'를 끄세요 "
+                         "(원본은 외장 드라이브 등으로 따로 옮겨도 파일 이름·크기가 같으면 자동으로 찾습니다).")
+            if st.button(f"클라우드로 복사하고 이 위치로 바꾸기 ({cache.human(total)})", type="primary",
+                         disabled=short or not names):
+                bar = st.progress(0.0, "복사 중…")
+                try:
+                    rep = sync.copy_workspace(cur, dst, with_media, names=names,
+                                              progress=lambda d_, t_, n_: bar.progress(min(1.0, d_ / t_), f"복사 중… {n_}"))
+                except OSError as e:
+                    bar.empty()
+                    st.error(f"복사 중 오류: {e}")
+                    return
+                bar.empty()
+                old_cache = paths.cache_root()
+                _set_workspace(dst)
+                for name in rep["copied"]:                  # 음량 분석은 이 PC 새 캐시 위치로 (다시 계산하지 않게)
+                    f = old_cache / name / "loudness.npy"
+                    if f.exists() and not (paths.cache_root() / name / "loudness.npy").exists():
+                        (paths.cache_root() / name).mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(f, paths.cache_root() / name / "loudness.npy")
+                S.cloud_msg = (f"복사 완료: 작업 {len(rep['copied'])}개" + (f", 원본 자료 {rep['media']}개" if with_media else "")
+                               + (f" (이미 있던 {len(rep['skipped'])}개는 건너뜀)" if rep["skipped"] else "")
+                               + ". 이제부터 작업은 클라우드에 저장됩니다. 클라우드 앱에서 업로드가 끝날 때까지 기다린 뒤 다른 PC에서 여세요.")
+                st.rerun()
+    with t2:
+        if there:
+            st.write(f"클라우드에 있는 작업 {len(there)}개: " + ", ".join(there[:10]) + (" …" if len(there) > 10 else ""))
+        else:
+            st.caption("아직 이 클라우드 위치에 작업이 없습니다. 다른 PC에서 먼저 '클라우드로 옮기기'를 하고, 동기화가 끝난 뒤 여기서 연결하세요.")
+        st.button("이 클라우드 위치 연결", type="primary", disabled=dst.resolve() == cur.resolve(),
+                  on_click=lambda: (_set_workspace(dst), S.update(cloud_msg="연결했습니다. 왼쪽 '📂 작업 목록에서 열기'에서 작업을 고르세요.")))
+    if S.get("cloud_msg"):
+        st.success(S.pop("cloud_msg"))
+    if paths.is_custom_workspace():
+        with st.expander("이 PC의 원래 위치로 되돌리기"):
+            st.caption(f"`{paths.default_workspace()}` 를 다시 씁니다. 클라우드의 작업은 지워지지 않습니다.")
+            st.button("원래 위치로 되돌리기", on_click=lambda: _set_workspace(None))
+    with st.expander("주의할 점"):
+        st.markdown("- **한 번에 한 PC에서만** 작업하세요. 다른 PC로 옮길 때는 프로그램을 끄고, 클라우드 앱에서 동기화가 끝난 것(✓)을 확인하세요. "
+                    "다른 PC에서 15분 안에 저장한 작업을 열면 경고가 뜹니다.\n"
+                    "- 원드라이브의 '필요할 때 다운로드'로 원본 영상이 온라인 전용이면 처음 열 때 내려받느라 느릴 수 있습니다. "
+                    "자주 쓰는 원본 폴더는 오른쪽 클릭 → **'항상 이 디바이스에 유지'**를 권장합니다.\n"
+                    "- 원본을 복사하지 않았다면 다른 PC에서도 같은 원본 영상을 클라우드 폴더 안에 두세요. 파일 이름·크기가 같으면 자동으로 찾습니다.\n"
+                    "- 자막 폰트는 클라우드로 옮겨지지 않습니다. 다른 PC에도 같은 폰트를 설치하세요.")
+
+
 def page_history():
     st.header("③ 제작 기록 · 정리")
-    t1, t2 = st.tabs(["🎬 제작 기록", "🧹 캐시 정리"])
+    t1, t2, t3 = st.tabs(["🎬 제작 기록", "🧹 캐시 정리", "☁️ 클라우드 연동"])
     with t1:
         history_list()
     with t2:
         cache_panel()
+    with t3:
+        cloud_panel()
 
 
 # ── 사이드바: 파일 선택 ───────────────────────────────────────────
@@ -433,6 +548,16 @@ with st.sidebar:
         st.text_input(label + " 경로", key=key)
 
     st.button("불러오기", type="primary", width="stretch", on_click=load_project)
+    projects = list_projects()
+    if projects:
+        with st.expander(f"📂 작업 목록에서 열기 ({len(projects)}개)", expanded=not project()):
+            names = {x["name"]: x for x in projects}
+            pick = st.selectbox("작업", list(names), key="proj_pick", label_visibility="collapsed",
+                                format_func=lambda n: n + ("" if names[n]["found"] else "  (원본 없음)"))
+            st.button("이 작업 열기", width="stretch", on_click=open_project, args=(names[pick],),
+                      disabled=not names[pick]["found"],
+                      help=None if names[pick]["found"] else f"이 PC에서 원본 영상을 찾지 못했습니다: {names[pick]['source']}")
+    st.caption(("☁️ 작업 저장: " if paths.is_custom_workspace() else "작업 저장: ") + f"`{paths.workspace()}`")
     if S.get("load_msg"):
         kind, msg = S.load_msg
         (st.success if kind == "ok" else st.error)(msg)
@@ -741,7 +866,7 @@ STYLE_KEYS = [f.name for f in __import__("dataclasses").fields(SubtitleStyle)]
 
 @st.cache_data(show_spinner=False)
 def cached_fonts(hangul_only: bool):
-    return list_fonts(ROOT / "workspace" / "fonts_cache.json", hangul_only)
+    return list_fonts(paths.cache_root() / "fonts_cache.json", hangul_only)
 
 
 def set_style_state(style: dict):
@@ -824,7 +949,7 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         o = ExportOptions(aspect=aspect, fill=fill, style=style, width=540, height=960)   # 작게 보여주므로 절반 해상도
         key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict()],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
-        png = pj.dir / "style_preview" / f"{key}.png"
+        png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
             try:
                 render_style_frame(Path(pj.source_video), t, sample, png, o)
@@ -919,7 +1044,7 @@ def subtitle_frames(s: float, e: float, text: str, opts: ExportOptions) -> list[
         t = round((c.start + c.end) / 2, 2)
         key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, style.to_dict()],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
-        png = pj.dir / "style_preview" / f"{key}.png"
+        png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
             render_style_frame(Path(pj.source_video), t, c.text, png, o)
         out.append((c, png))
@@ -965,7 +1090,7 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
                 S.sub_play_seen, S.sub_play_i = req, i
             if req and S.get("sub_play_i") == i:
                 try:
-                    clip = audio_clip(Path(pj.source_video), s, e, pj.dir / "sub_audio", pad=S.get("sub_pad", 0.3))
+                    clip = audio_clip(Path(pj.source_video), s, e, pj.cache_dir / "sub_audio", pad=S.get("sub_pad", 0.3))
                     slots[req % 2].audio(str(clip), format="audio/mp4", autoplay=True)
                 except FFmpegError as err:
                     show_ffmpeg_error(err)
@@ -1435,7 +1560,7 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, opts: ExportOptions, seg_s
         src_t = plan.orig_of_view(new.t)
         key = hashlib.md5(json.dumps([pj.source_video, src_t, new.to_dict(), o.aspect, o.fill],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
-        png = pj.dir / "thumb_preview" / f"{key}.jpg"
+        png = pj.cache_dir / "thumb_preview" / f"{key}.jpg"
         ok = source == "frame" or (image and Path(image).is_file())
         if ok and not png.exists():
             try:
@@ -1589,7 +1714,7 @@ def page_edit():
     key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode,
                           clip.get("inserts"), clip.get("overlays"), clip.get("ending")], ensure_ascii=False)
     pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
-    prev_path = pj.dir / "preview" / f"{pkey}.mp4"
+    prev_path = pj.cache_dir / "preview" / f"{pkey}.mp4"
     if st.button("미리보기 만들기 (저해상도)"):
         if not prev_path.exists():
             bar = st.progress(0.0, "미리보기 만드는 중…")

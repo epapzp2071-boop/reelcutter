@@ -2,11 +2,21 @@
 import json
 import os
 import re
+import socket
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE = ROOT / "workspace"
+from core import paths
+
+ROOT = paths.ROOT
+LOCK_FILE = "editing.json"          # 마지막으로 저장한 PC (클라우드로 두 PC에서 동시에 고치는 것 경고)
+LOCK_MINUTES = 15
+
+
+def workspace() -> Path:
+    """작업물 위치 (기본 workspace/, 클라우드 폴더로 바꿀 수 있음 — core.paths)."""
+    return paths.workspace()
 
 
 def safe_name(text: str) -> str:
@@ -35,7 +45,12 @@ class Project:
 
     @property
     def dir(self) -> Path:
-        return WORKSPACE / self.name
+        return workspace() / self.name
+
+    @property
+    def cache_dir(self) -> Path:
+        """미리보기·음량 분석 등 다시 만들 수 있는 파일. 작업물이 클라우드에 있으면 이 PC의 로컬 폴더."""
+        return paths.cache_root() / self.name
 
     def save(self) -> Path:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -43,7 +58,22 @@ class Project:
         skip = {"name", "moved_from", "relocated"}
         data = {k: v for k, v in asdict(self).items() if k not in skip}
         p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            (self.dir / LOCK_FILE).write_text(json.dumps({"host": socket.gethostname(), "time": time.time()}),
+                                              encoding="utf-8")
+        except OSError:
+            pass
         return p
+
+    def other_editor(self) -> str | None:
+        """최근(15분 안)에 다른 PC가 이 프로젝트를 저장했으면 그 PC 이름 (클라우드 동시 편집 경고용)."""
+        try:
+            d = json.loads((self.dir / LOCK_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if d.get("host") != socket.gethostname() and time.time() - float(d.get("time", 0)) < LOCK_MINUTES * 60:
+            return d.get("host")
+        return None
 
     @classmethod
     def for_video(cls, video: Path) -> "Project":
@@ -56,7 +86,7 @@ class Project:
         base = safe_name(video.stem)
         for n in range(1, 100):
             name = base if n == 1 else f"{base} ({n})"
-            p = WORKSPACE / name / "project.json"
+            p = workspace() / name / "project.json"
             if not p.exists():
                 return cls(source_video=str(video), name=name, subtitle_style=load_default_style(),
                            source_size=size)
@@ -77,6 +107,7 @@ class Project:
                 pj.moved_from = str(old)
                 pj.source_video = str(video)
                 pj.relocated = pj.relocate(old.parent, video.parent)
+            pj.relocated += pj.fix_moved_paths()
             return pj
         raise RuntimeError("같은 이름의 프로젝트가 너무 많습니다.")
 
@@ -95,6 +126,14 @@ class Project:
                 for item in clip.get(key) or []:
                     refs.append((f"{cname} · {label}", item["file"],
                                  lambda p, it=item: it.__setitem__("file", p)))
+            end = clip.get("ending") or {}
+            for key, label in (("voice", "엔딩 목소리"), ("file", "엔딩 화면")):
+                if end.get(key):
+                    refs.append((f"{cname} · {label}", end[key], lambda p, d=end, k=key: d.__setitem__(k, p)))
+            th = clip.get("thumbnail") or {}
+            for key, label in (("image", "썸네일 사진"), ("saved", "저장한 썸네일")):
+                if th.get(key):
+                    refs.append((f"{cname} · {label}", th[key], lambda p, d=th, k=key: d.__setitem__(k, p)))
         return refs
 
     def missing_files(self) -> list[tuple[str, str]]:
@@ -119,6 +158,17 @@ class Project:
         fixed = 0
         for _, path in self.missing_files():
             found = relocated_path(Path(path), Path(old_base), Path(new_base))
+            if found:
+                fixed += self.replace_path(path, str(found))
+        return fixed
+
+    def fix_moved_paths(self) -> int:
+        """작업 폴더를 옮겼거나(클라우드) 다른 PC라서 경로 앞부분이 달라진 파일을 찾아 고친다. 고친 경로 수.
+        ① 이 프로젝트 폴더 안 파일(녹음·저장한 썸네일 등): '.../<프로젝트 이름>/나머지' → 지금 프로젝트 폴더/나머지
+        ② 클라우드 폴더 안 파일(원본 등): '.../<클라우드 폴더 이름>/나머지' → 지금 클라우드 폴더/나머지"""
+        fixed = 0
+        for _, path in self.missing_files():
+            found = moved_path(Path(path), self.dir, workspace().parent)
             if found:
                 fixed += self.replace_path(path, str(found))
         return fixed
@@ -166,6 +216,50 @@ def relocated_path(path: Path, old_base: Path, new_base: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
+def moved_path(path: Path, project_dir: Path, sync_root: Path) -> Path | None:
+    """없는 경로를 지금 위치 기준으로 다시 찾는다 (fix_moved_paths 설명 참고)."""
+    parts = [x.lower() for x in path.parts]
+    for anchor, base in ((project_dir.name, project_dir), (sync_root.name, sync_root)):
+        if anchor.lower() in parts:
+            i = len(parts) - 1 - parts[::-1].index(anchor.lower())
+            cand = base.joinpath(*path.parts[i + 1:])
+            if cand.is_file():
+                return cand
+    return None
+
+
+def locate_source(source: str, sync_root: Path | None = None) -> Path | None:
+    """프로젝트의 원본 영상 경로. 그 자리에 없으면 클라우드 폴더 기준으로 다시 찾는다(다른 PC)."""
+    p = Path(source)
+    if p.is_file():
+        return p
+    root = sync_root or workspace().parent
+    parts = [x.lower() for x in p.parts]
+    if root.name.lower() in parts:
+        i = len(parts) - 1 - parts[::-1].index(root.name.lower())
+        cand = root.joinpath(*p.parts[i + 1:])
+        if cand.is_file():
+            return cand
+    return None
+
+
+def list_projects() -> list[dict]:
+    """작업 목록 [{"name", "source", "found"(이 PC에서 찾은 원본 경로 또는 None), "modified"}], 최근 수정 순."""
+    out = []
+    ws = workspace()
+    for d in ws.iterdir() if ws.is_dir() else []:
+        pf = d / "project.json"
+        if not pf.is_file():
+            continue
+        try:
+            data = json.loads(pf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        src = data.get("source_video", "")
+        out.append({"name": d.name, "source": src, "found": locate_source(src), "modified": pf.stat().st_mtime})
+    return sorted(out, key=lambda x: -x["modified"])
+
+
 def same_file(a, b) -> bool:
     """경로가 같거나, 이름과 크기가 같으면 같은 파일로 본다 (다른 위치로 옮긴 경우)."""
     a, b = Path(a), Path(b)
@@ -177,16 +271,18 @@ def same_file(a, b) -> bool:
         return a.name == b.name and not a.exists()     # 예전 경로가 사라졌으면 이름만으로
 
 
-DEFAULT_STYLE_FILE = WORKSPACE / "subtitle_style.json"     # 모든 프로젝트에 쓰는 기본 자막 스타일
+def default_style_file() -> Path:
+    return workspace() / "subtitle_style.json"     # 모든 프로젝트에 쓰는 기본 자막 스타일
 
 
 def load_default_style() -> dict:
     try:
-        return json.loads(DEFAULT_STYLE_FILE.read_text(encoding="utf-8"))
+        return json.loads(default_style_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
 def save_default_style(style: dict):
-    DEFAULT_STYLE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DEFAULT_STYLE_FILE.write_text(json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")
+    f = default_style_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")

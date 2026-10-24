@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from core.project import WORKSPACE, safe_name
+from core.project import safe_name, workspace
 
 HISTORY = "history.json"
 CUSTOM = "__custom__"
@@ -140,10 +140,11 @@ def remove(project_dir: Path, entry_id: str) -> bool:
     return len(rest) != len(items)
 
 
-def all_entries(workspace: Path = WORKSPACE) -> list[tuple[Path, dict]]:
+def all_entries(ws: Path | None = None) -> list[tuple[Path, dict]]:
     """모든 프로젝트의 기록, 최신순. [(프로젝트 폴더, 기록)]"""
     out = []
-    for d in sorted(Path(workspace).iterdir()) if Path(workspace).is_dir() else []:
+    ws = Path(ws or workspace())
+    for d in sorted(ws.iterdir()) if ws.is_dir() else []:
         if (d / "project.json").is_file():
             out += [(d, e) for e in load(d)]
     return sorted(out, key=lambda x: x[1].get("created", 0), reverse=True)

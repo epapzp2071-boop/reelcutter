@@ -11,8 +11,8 @@ from core.project import Project, relocated_path, same_file
 @pytest.fixture
 def ws(tmp_path, monkeypatch):
     w = tmp_path / "workspace"
-    monkeypatch.setattr(project, "WORKSPACE", w)
-    monkeypatch.setattr(project, "DEFAULT_STYLE_FILE", w / "subtitle_style.json")
+    monkeypatch.setenv("REELCUTTER_WORKSPACE", str(w))      # 작업 위치 (core.paths)
+    monkeypatch.setenv("REELCUTTER_CACHE", str(w))
     return w
 
 

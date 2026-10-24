@@ -52,6 +52,8 @@ reelcutter/
 ├─ .streamlit/config.toml    # headless(첫 실행 이메일 질문 방지), 사용 통계 끔
 ├─ core/
 │  ├─ ffmpeg_utils.py        # ffmpeg/ffprobe 호출, 경로 처리
+│  ├─ paths.py               # 작업물 위치(기본 workspace/ 또는 클라우드, .env REELCUTTER_WORKSPACE)·캐시 위치
+│  ├─ sync.py                # 클라우드 연동: 동기화 폴더 찾기, 작업물(+원본) 복사·경로 바꾸기, 공간 확인
 │  ├─ silence.py             # 무음 감지 → 컷 목록
 │  ├─ tempo.py               # 릴스별 템포(마 제거): 음량 무음 + 자막 사이 틈, 세기 프리셋
 │  ├─ waveform.py            # 파형/음량 곡선 데이터 (화면 표시용)
@@ -91,6 +93,7 @@ reelcutter/
 │  ├─ test_ending.py         # 엔딩 멘트(붙이기·위에 얹기, 소리 줄임, 목소리, 자막), 썸네일
 │  ├─ test_tempo.py          # 템포: 세기별 무음 컷, 자막 사이 틈, 합치기
 │  ├─ test_sub_edit.py       # 자막 나누기·합치기·추가·삭제, 자막 듣기 소리 조각
+│  ├─ test_sync.py           # 클라우드: 저장 위치, 복사·경로 바꾸기, 다른 PC에서 다시 찾기, 캐시는 로컬
 │  ├─ test_history.py        # 제작 기록(기록·교체·삭제·하위 폴더·제목 바뀐 파일 맞추기), 캐시 정리
 │  └─ fake_claude/fake_claude.py  # 가짜 claude 실행파일
 └─ workspace/                # 결과물 (git 제외)
@@ -118,6 +121,7 @@ reelcutter/
 - (개정 2026-10-15) **결과물 이름 = 썸네일 제목** (`history.reel_name`: `*`·`|` 제거, 제목이 없으면 '후보 제목_시작-끝'). 릴스마다 폴더: `exports/<이름>/<이름>.mp4 · .srt · _썸네일.jpg`. `history.output_path`: 같은 이름을 다른 릴스(다른 후보, 또는 같은 후보라도 구간이 절반 미만 겹침)가 쓰고 있으면 `이름 (2)`…, 같은 릴스를 다시 내보내거나 이 릴스가 저장한 썸네일만 있는 폴더면 그대로. 편집 화면의 "이 구간을 새 후보로 복사"는 지금 구간·설정을 별도 후보(`c1`…)로 만든다(같은 후보를 여러 구간에 쓰면 설정을 함께 쓰므로).
 - (개정 2026-10-14) **제작 기록** `workspace/<name>/history.json`: 내보내기(mp4)·캡컷 초안마다 `{"id", "created", "kind"("mp4"|"capcut"), "title", "clip_id"(후보 id 또는 "__custom__"), "seg", "clip"(그때 릴스 설정 전체 복사본), "options"(opt_aspect·opt_fill·opt_fps·opt_burn·opt_hdr), "style", "mp4", "srt", "thumbnail"(프로젝트 폴더 기준 상대 경로), "duration", "draft", "auto"}`. 같은 결과물을 다시 만들면 그 기록을 바꾼다. 기록 기능 이전 파일은 `backfill`이 `exports/` 아래(하위 폴더 포함)에서 찾아 `auto: true`로 넣는다(파일 이름 '제목_시작-끝' → 같은 제목 중 가장 가까운 후보, 제목이 바뀌었으면 구간이 60% 이상 겹치는 후보). 사용자가 결과물을 하위 폴더로 옮겨도 `find_file`이 같은 이름으로 찾는다. 컷·자막 문구는 프로젝트 공통이라 기록에서 되살리지 않는다.
 - (개정 2026-10-12) **다른 위치·다른 PC 이어받기**: `source_size`(원본 파일 크기)를 저장한다. `Project.for_video`는 경로가 같거나 **파일 이름 + 크기**가 같으면 같은 원본으로 보고 이어받고, 예전 원본 폴더 기준 상대 위치로 SRT·끼워넣기·덮기·폰트 경로를 자동 수정한다(`relocate`). 못 찾은 파일은 화면에서 폴더 검색(`find_in_folder`, 같은 파일 이름) 또는 개별 지정(`replace_path`)으로 다시 연결한다. 폰트는 이 PC에 설치된 같은 이름의 폰트 파일로 바꾼다. 이름만 같은 다른 영상이면 `이름 (2)` 폴더를 써서 기존 작업을 덮어쓰지 않는다.
+- (개정 2026-10-24) **작업물 위치·클라우드 연동** (`core/paths.py`, `core/sync.py`): 작업물 위치는 `paths.workspace()` — 기본 `workspace/`, 이 PC의 `.env` `REELCUTTER_WORKSPACE`로 클라우드 동기화 폴더(`<클라우드>/ReelCutter/workspace`)로 바꾼다(PC마다 경로가 달라 git에 안 올림). 위치를 바꾸면 캐시(`preview`·`style_preview`·`thumb_preview`·`sub_audio`·`loudness.npy`·폰트 목록)는 `Project.cache_dir` = `%LOCALAPPDATA%/ReelCutter/cache/<프로젝트>`(PC마다 따로, 클라우드 용량 안 씀). `sync.copy_workspace`: 고른 프로젝트의 작업물(캐시 제외)을 복사, 이미 있으면 건너뜀(다른 PC 작업 보호), 선택 시 원본·SRT·끼워넣기·덮기·엔딩·썸네일 자료(윈도우 기본 폰트 제외)를 `<클라우드>/ReelCutter/원본/<프로젝트>/`로 복사하고 project.json·history.json 안 경로를 바꾼다. 원래 폴더는 지우지 않는다. 공간이 모자라면(남은 공간−1GB) 시작 전에 멈춘다. 다른 PC: 클라우드 폴더 경로가 달라도 `Project.fix_moved_paths`/`locate_source`가 '…/<프로젝트 이름>/나머지'·'…/ReelCutter/나머지'를 지금 위치로 다시 찾는다. `project.json` 저장 때 `editing.json`(PC 이름·시각)을 남겨, 15분 안에 다른 PC가 저장한 작업을 열면 경고.
 - 화면에서는 **릴스 시간**으로 입력받고 `Plan.orig_of_out`으로 원본 시간으로 바꿔 저장한다 (원칙 1). 끼워넣은 영상 안의 시점은 그 끼워넣기 위치로 붙는다.
 
 ### 4.2 릴스 후보 (AI 출력) — `prompts/highlight_schema.json`
@@ -347,6 +351,7 @@ class ManualProvider:
 5. **내보내기**: mp4(9:16 / 원본 비율 선택), SRT, (선택) 캡컷 프로젝트. 내보내면 제작 기록에 남는다.
 6. (개정 2026-10-14) **④ 제작 기록 · 정리** (영상을 불러오지 않아도 열림)
    - 제작 기록: 모든 프로젝트의 기록 최신순, 원본 영상 필터·제목 검색, 썸네일, 설정 요약, "만든 뒤 설정이 바뀜" 표시. **편집 열기**(지금 설정) / **기록 당시 설정으로 열기**(릴스 설정·자막 스타일·영상 옵션 되살림, 후보가 사라졌으면 다시 추가) — 둘 다 그 영상을 만든 구간으로 열고 필요하면 그 프로젝트를 불러온다. 재생·폴더·기록 삭제(파일은 그대로).
+   - (개정 2026-10-24) ☁️ 클라우드 연동: 클라우드 폴더 자동 찾기(OneDrive 환경변수·Dropbox·구글 드라이브 가상 드라이브 '내 드라이브' 등)·직접 선택, ⬆️ 옮길 작업 고르기 + 원본도 복사 + 크기·남은 공간 표시 → 복사 후 위치 전환(음량 분석은 새 로컬 캐시로 복사), 🔗 다른 PC에서 연결, 원래 위치로 되돌리기. 사이드바 '📂 작업 목록에서 열기'(원본을 이 PC 기준으로 다시 찾음)와 저장 위치 표시.
    - 캐시 정리: 종류별 개수·용량, 체크한 것만 지움. 결과물(exports)·project.json·history.json·엔딩에 쓰는 녹음은 지우지 않는다. 임시 폴더는 1시간 지난 것만. 스타일·썸네일 미리보기는 540x960으로 만들어 용량을 줄였다.
 
 ### 5.6 내보내기 — `core/export.py`

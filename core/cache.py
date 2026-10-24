@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.project import WORKSPACE
+from core import paths
 
 
 @dataclass(frozen=True)
@@ -62,19 +62,30 @@ def _find_values(obj, key):
             yield from _find_values(v, key)
 
 
-def files(kind: str, workspace: Path = WORKSPACE) -> list[Path]:
+def _roots(workspace):
+    """(작업물 위치, 캐시 위치). 작업물을 클라우드로 옮기면 캐시는 이 PC의 로컬 폴더에 따로 있다(core.paths)."""
+    if workspace is not None:
+        return Path(workspace), Path(workspace)
+    return paths.workspace(), paths.cache_root()
+
+
+def files(kind: str, workspace: Path | None = None) -> list[Path]:
     """이 종류로 지울 파일·폴더 목록."""
     out = []
     if kind == "temp":                                   # 1시간 넘은 것만 (지금 내보내는 중인 폴더는 건드리지 않게)
         old = time.time() - 3600
         return [p for p in Path(tempfile.gettempdir()).glob("reelcutter_*") if p.is_dir() and p.stat().st_mtime < old]
-    for d in _projects(workspace):
-        if kind in FOLDERS:
-            f = d / FOLDERS[kind]
-            out += [p for p in f.iterdir() if p.is_file()] if f.is_dir() else []
-        elif kind == "loudness":
-            out += [p for p in [d / "loudness.npy"] if p.is_file()]
-        elif kind == "voice_unused":
+    ws, cr = _roots(workspace)
+    if kind in FOLDERS or kind == "loudness":
+        for d in [x for x in cr.iterdir() if x.is_dir()] if cr.is_dir() else []:
+            if kind in FOLDERS:
+                f = d / FOLDERS[kind]
+                out += [p for p in f.iterdir() if p.is_file()] if f.is_dir() else []
+            else:
+                out += [p for p in [d / "loudness.npy"] if p.is_file()]
+        return out
+    for d in _projects(ws):
+        if kind == "voice_unused":
             used = _used_voices(d)
             vd = d / "voice"
             out += [p for p in vd.iterdir() if p.is_file() and p.name.lower() not in used] if vd.is_dir() else []
@@ -87,18 +98,18 @@ def _size(p: Path) -> int:
     return p.stat().st_size
 
 
-def usage(workspace: Path = WORKSPACE) -> dict:
+def usage(workspace: Path | None = None) -> dict:
     """{종류: (파일 수, 바이트)} + "exports": 내보낸 결과물(지우지 않음, 참고용)."""
     out = {}
     for k in KINDS:
         fs = files(k.key, workspace)
         out[k.key] = (len(fs), sum(_size(f) for f in fs))
-    ex = [f for d in _projects(workspace) for f in (d / "exports").rglob("*") if f.is_file()]
+    ex = [f for d in _projects(_roots(workspace)[0]) for f in (d / "exports").rglob("*") if f.is_file()]
     out["exports"] = (len(ex), sum(f.stat().st_size for f in ex))
     return out
 
 
-def clear(kinds, workspace: Path = WORKSPACE) -> tuple[int, int]:
+def clear(kinds, workspace: Path | None = None) -> tuple[int, int]:
     """고른 종류를 지운다. 반환: (지운 수, 확보한 바이트). 사용 중이라 못 지운 파일은 건너뛴다."""
     n = freed = 0
     for kind in kinds:
