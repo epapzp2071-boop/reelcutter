@@ -155,3 +155,15 @@ def test_copy_without_source_video(env, monkeypatch):
     pj2 = Project.for_video(pc2_video)
     assert pj2.dir == dst / "원본 영상" and pj2.missing_files() == []
     assert pj2.subtitles_srt == str(media / "원본 영상.srt")
+
+
+def test_google_drive_root_and_unwritable(tmp_path):
+    g = tmp_path / "G드라이브"
+    (g / "내 드라이브").mkdir(parents=True)
+    (g / "다른 컴퓨터").mkdir()
+    assert sync.sync_workspace(g) == g / "내 드라이브" / "ReelCutter" / "workspace"      # G:\ → G:\내 드라이브
+    assert sync.sync_workspace(g / "내 드라이브") == g / "내 드라이브" / "ReelCutter" / "workspace"
+    blocker = tmp_path / "파일"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(OSError, match="파일을 만들 수 없습니다"):
+        sync.check_writable(blocker / "ReelCutter" / "workspace")

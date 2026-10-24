@@ -439,9 +439,14 @@ def cloud_panel():
     found = sync.detect_cloud_folders()
     opts = [str(p) for _, p in found]
     labels = {str(p): f"{n} — {p}" for n, p in found}
-    c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
     if opts:
         S.setdefault("cloud_folder", opts[0])
+        bcols = st.columns(len(found) + 1)
+        for i, (n, fp) in enumerate(found):
+            bcols[i].button(f"{n}", key=f"cloud_pick_{i}", width="stretch", help=str(fp),
+                            type="primary" if S.get("cloud_folder") == str(fp) else "secondary",
+                            on_click=lambda v=str(fp): S.update(cloud_folder=v))
+    c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
     c2.button("다른 폴더 선택…", width="stretch", on_click=lambda: S.update(cloud_folder=pick_folder() or S.get("cloud_folder", "")))
     folder = c1.text_input("클라우드 폴더", key="cloud_folder", placeholder="예: C:\\Users\\나\\OneDrive",
                            help="찾은 클라우드: " + (", ".join(labels.values()) if labels else "없음 — 직접 고르세요"))
@@ -492,7 +497,7 @@ def cloud_panel():
                                               progress=lambda d_, t_, n_: bar.progress(min(1.0, d_ / t_), f"복사 중… {n_}"))
                 except OSError as e:
                     bar.empty()
-                    st.error(f"복사 중 오류: {e}")
+                    st.error(f"복사하지 못했습니다: {e}\n\n작업 저장 위치는 바뀌지 않았습니다.")
                     return
                 bar.empty()
                 old_cache = paths.cache_root()

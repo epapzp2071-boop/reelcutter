@@ -43,9 +43,33 @@ def detect_cloud_folders() -> list[tuple[str, Path]]:
     return found
 
 
+DRIVE_HOMES = ("내 드라이브", "My Drive")          # 구글 드라이브: 드라이브 맨 위(G:/)에는 쓸 수 없고 이 안에만 저장된다
+
+
+def cloud_home(folder: Path) -> Path:
+    """사용자가 고른 폴더 → 실제로 파일을 둘 수 있는 클라우드 폴더 (구글 드라이브: G: 맨 위 → G:/내 드라이브)."""
+    folder = Path(folder)
+    for sub in DRIVE_HOMES:
+        if (folder / sub).is_dir() and folder.name not in DRIVE_HOMES:
+            return folder / sub
+    return folder
+
+
+def check_writable(ws: Path):
+    """작업 위치에 폴더·파일을 만들 수 있는지 미리 확인. 안 되면 이유를 담은 OSError."""
+    try:
+        Path(ws).mkdir(parents=True, exist_ok=True)
+        t = Path(ws) / ".reelcutter_write_test"
+        t.write_text("ok", encoding="utf-8")
+        t.unlink()
+    except OSError as e:
+        raise OSError(f"'{ws}' 에 파일을 만들 수 없습니다 ({e.strerror or e}). 클라우드 앱이 켜져 있고 로그인돼 있는지, "
+                      "구글 드라이브라면 '내 드라이브' 안을 골랐는지 확인하세요.") from e
+
+
 def sync_workspace(folder: Path) -> Path:
     """클라우드 폴더 → 그 안의 작업물 위치."""
-    folder = Path(folder)
+    folder = cloud_home(Path(folder))
     if folder.name == "workspace" and folder.parent.name == SYNC_DIR:
         return folder
     if folder.name == SYNC_DIR:
@@ -133,7 +157,7 @@ def copy_workspace(src_ws: Path, dst_ws: Path, with_media: bool, progress=None, 
     """작업물을 클라우드 위치로 복사(원래 것은 그대로). 이미 있는 프로젝트는 건너뛴다(다른 PC의 작업을 덮어쓰지 않게).
     progress(완료 바이트, 전체 바이트, 지금 파일 이름). 반환: {"copied": [...], "skipped": [...], "media": 파일 수}."""
     src_ws, dst_ws = Path(src_ws), Path(dst_ws)
-    dst_ws.mkdir(parents=True, exist_ok=True)
+    check_writable(dst_ws)
     p = plan(src_ws, dst_ws, with_media, names, include_source)
     total, done = p["work_bytes"] + p["media_bytes"], 0
     if total > free_space(dst_ws) - 1024 ** 3:          # 1GB는 남겨 둔다
