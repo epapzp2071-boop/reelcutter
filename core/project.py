@@ -228,8 +228,9 @@ def moved_path(path: Path, project_dir: Path, sync_root: Path) -> Path | None:
     return None
 
 
-def locate_source(source: str, sync_root: Path | None = None) -> Path | None:
-    """프로젝트의 원본 영상 경로. 그 자리에 없으면 클라우드 폴더 기준으로 다시 찾는다(다른 PC)."""
+def locate_source(source: str, sync_root: Path | None = None, size: int | None = None, dirs=()) -> Path | None:
+    """프로젝트의 원본 영상 경로. 그 자리에 없으면 클라우드 폴더 기준으로 다시 찾고(다른 PC),
+    그래도 없으면 dirs(이 PC에서 다른 원본이 있는 폴더 등)에서 같은 이름(size가 있으면 크기까지 같은) 파일을 찾는다."""
     p = Path(source)
     if p.is_file():
         return p
@@ -240,12 +241,20 @@ def locate_source(source: str, sync_root: Path | None = None) -> Path | None:
         cand = root.joinpath(*p.parts[i + 1:])
         if cand.is_file():
             return cand
+    for d in dirs:
+        cand = Path(d) / p.name
+        try:
+            if p.name and cand.is_file() and (not size or cand.stat().st_size == size):
+                return cand
+        except OSError:
+            pass
     return None
 
 
-def list_projects() -> list[dict]:
-    """작업 목록 [{"name", "source", "found"(이 PC에서 찾은 원본 경로 또는 None), "modified"}], 최근 수정 순."""
-    out = []
+def list_projects(extra_dirs=()) -> list[dict]:
+    """작업 목록 [{"name", "source", "found"(이 PC에서 찾은 원본 경로 또는 None), "modified"}], 최근 수정 순.
+    원본을 못 찾은 작업은 extra_dirs와 다른 작업의 원본이 있는 폴더에서 같은 이름·크기의 영상을 찾는다."""
+    rows = []
     ws = workspace()
     for d in ws.iterdir() if ws.is_dir() else []:
         pf = d / "project.json"
@@ -256,8 +265,13 @@ def list_projects() -> list[dict]:
         except (OSError, ValueError):
             continue
         src = data.get("source_video", "")
-        out.append({"name": d.name, "source": src, "found": locate_source(src), "modified": pf.stat().st_mtime})
-    return sorted(out, key=lambda x: -x["modified"])
+        rows.append(({"name": d.name, "source": src, "found": locate_source(src), "modified": pf.stat().st_mtime},
+                     data.get("source_size")))
+    dirs = list(dict.fromkeys([Path(x) for x in extra_dirs] + [r["found"].parent for r, _ in rows if r["found"]]))
+    for r, size in rows:
+        if not r["found"] and dirs:
+            r["found"] = locate_source(r["source"], size=size, dirs=dirs)
+    return sorted((r for r, _ in rows), key=lambda x: -x["modified"])
 
 
 def same_file(a, b) -> bool:

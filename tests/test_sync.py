@@ -167,3 +167,30 @@ def test_google_drive_root_and_unwritable(tmp_path):
     blocker.write_text("x", encoding="utf-8")
     with pytest.raises(OSError, match="파일을 만들 수 없습니다"):
         sync.check_writable(blocker / "ReelCutter" / "workspace")
+
+
+def test_find_source_in_other_project_folder(env, monkeypatch):
+    """원본을 안 옮긴 다른 PC: 다른 작업의 원본이 있는 폴더나 골라 둔 영상의 폴더에서 같은 이름·크기로 찾는다."""
+    dst = sync.sync_workspace(env["cloud"])
+    sync.copy_workspace(env["local"], dst, True, include_source=False)
+    pc2 = env["tmp"] / "D드라이브" / "노노그램"
+    pc2.mkdir(parents=True)
+    import shutil
+    shutil.rmtree(env["media"])
+    monkeypatch.setenv(paths.WORKSPACE_KEY, str(dst))
+    monkeypatch.delenv(paths.CACHE_KEY)
+    assert project.list_projects()[0]["found"] is None                                 # 아직 이 PC에 없음
+    (pc2 / "원본 영상.mp4").write_bytes(b"v" * 999)                                     # 이름만 같고 크기가 다름
+    assert project.list_projects([pc2])[0]["found"] is None
+    (pc2 / "원본 영상.mp4").write_bytes(b"v" * 1000)
+    assert project.list_projects([pc2])[0]["found"] == pc2 / "원본 영상.mp4"           # 골라 둔 영상의 폴더에서 찾음
+    other = Project.for_video(_video(pc2, "다른 영상.mp4"))                            # 이 PC에서 연 다른 작업
+    other.save()
+    found = {x["name"]: x["found"] for x in project.list_projects()}
+    assert found["원본 영상"] == pc2 / "원본 영상.mp4"                                   # 다른 작업의 원본 폴더에서 찾음
+
+
+def _video(folder, name):
+    v = folder / name
+    v.write_bytes(b"x" * 10)
+    return v

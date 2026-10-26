@@ -19,7 +19,7 @@ from core import cache, ffmpeg_utils, highlights, history, paths, sub_edit, sync
 from core.export import ExportOptions, audio_clip, export_clip, preview_options, render_style_frame
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
-from core.project import Project, list_projects, locate_source
+from core.project import Project, list_projects
 from core.project import load_default_style, same_file, save_default_style
 from core.style import SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
@@ -266,11 +266,20 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
     d = Path(project_dir)
     if not (project() and project().dir.resolve() == d.resolve()):
         src = _project_json(d).get("source_video", "")
-        found = locate_source(src)                      # 다른 PC면 클라우드 폴더 기준으로 다시 찾는다
-        S.video_path, S.srt_path = str(found or src), ""
+        typed = Path(S.get("video_path", "").strip().strip('"'))   # 왼쪽에서 골라 둔 영상 (불러오기 전이어도)
+        # 다른 PC면 클라우드 폴더 기준, 골라 둔 영상의 폴더, 다른 작업의 원본 폴더에서 같은 이름·크기로 다시 찾는다
+        item = next((x for x in list_projects([typed.parent] if typed.is_file() else [])
+                     if x["name"] == d.name), None)
+        found = item and item["found"]
+        if not found:                                   # 골라 둔 경로를 옛 PC 경로로 덮어쓰지 않는다
+            S.hist_msg = ("error", f"이 PC에서 원본 영상 '{Path(src).name}'을 찾지 못했습니다 (저장된 위치: {src}).\n\n"
+                                   "왼쪽 **원본 영상 찾아보기**로 같은 영상을 고르고 **불러오기**를 누른 뒤 다시 누르세요.")
+            return
+        S.video_path, S.srt_path = str(found), ""
         load_project()
         if not (project() and project().dir.resolve() == d.resolve()):
-            S.hist_msg = ("error", f"원본 영상을 열 수 없습니다: {src}\n\n원본 위치가 바뀌었다면 왼쪽에서 그 영상을 직접 불러온 뒤 다시 누르세요.")
+            S.hist_msg = ("error", f"원본 영상을 열 수 없습니다: {found}\n\n같은 이름의 다른 영상(크기가 다름)일 수 있습니다. "
+                                   "왼쪽에서 원래 영상을 직접 불러온 뒤 다시 누르세요.")
             return
     p, cid = project(), entry["clip_id"]
     if restore:
