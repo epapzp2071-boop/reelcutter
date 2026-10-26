@@ -20,7 +20,8 @@ from core.export import ExportOptions, audio_clip, export_clip, preview_options,
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project, list_projects
-from core.project import load_default_style, same_file, save_default_style
+from core.project import (delete_style_preset, load_default_style, load_style_presets, same_file,
+                          save_default_style, save_style_preset)
 from core.style import SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
@@ -160,7 +161,11 @@ def load_srt_safe(pj: Project) -> list:
 def fix_font_path(pj: Project):
     """다른 PC에서 폰트 파일 경로가 없으면, 이 PC에 설치된 같은 이름의 폰트 파일로 바꾼다.
     없으면 파일 지정을 지우고 이름으로 찾게 한다 (그 폰트가 없으면 기본 폰트로 그려짐)."""
-    st_ = pj.subtitle_style
+    fix_style_font(pj.subtitle_style)
+
+
+def fix_style_font(st_: dict):
+    """스타일의 폰트 파일이 이 PC에 없으면 같은 이름의 설치된 폰트로 바꾼다 (fix_font_path 참고)."""
     ff = st_.get("font_file")
     if not ff or Path(ff).is_file():
         return
@@ -915,6 +920,41 @@ def set_style_state(style: dict):
     S.sty_loaded = True
 
 
+def load_default_style_state():
+    style = load_default_style()
+    fix_style_font(style)
+    set_style_state(style)
+
+
+def apply_style_preset():
+    name = S.get("style_preset_pick")
+    style = load_style_presets().get(name)
+    if style is None:
+        return
+    style = dict(style)
+    fix_style_font(style)
+    set_style_state(style)
+    S.style_msg = ("ok", f"'{name}' 스타일을 불러왔습니다.")
+
+
+def store_style_preset():
+    name = S.get("style_preset_name", "").strip()
+    try:
+        save_style_preset(name, current_style().to_dict())
+    except (ValueError, OSError) as e:
+        S.style_msg = ("error", str(e))
+        return
+    S.style_preset_pick, S.style_preset_name = name, ""
+    S.style_msg = ("ok", f"'{name}' 이름으로 저장했습니다.")
+
+
+def remove_style_preset():
+    name = S.get("style_preset_pick")
+    delete_style_preset(name)
+    S.pop("style_preset_pick", None)
+    S.style_msg = ("ok", f"'{name}' 스타일을 지웠습니다.")
+
+
 def pick_font_file():
     p = pick_file("font")
     if not p:
@@ -967,8 +1007,21 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         e1.button("기본값으로 저장", width="stretch", help="새 프로젝트에도 이 스타일을 씁니다",
                   on_click=lambda: (save_default_style(current_style().to_dict()),
                                     S.update(style_msg=("ok", "기본 스타일로 저장했습니다."))))
-        e2.button("기본값 불러오기", width="stretch", on_click=lambda: set_style_state(load_default_style()))
-        e3.button("처음 설정으로", width="stretch", on_click=lambda: set_style_state({}))
+        e2.button("기본값 불러오기", width="stretch", on_click=load_default_style_state,
+                  disabled=not load_default_style())
+        e3.button("처음 설정으로", width="stretch", on_click=lambda: set_style_state({}),
+                  help="프로그램 기본 스타일(맑은 고딕 72)로 되돌립니다")
+        presets = load_style_presets()
+        with st.expander(f"💾 저장한 스타일 ({len(presets)}개)", expanded=bool(presets)):
+            p1, p2, p3 = st.columns([3, 1, 1], vertical_alignment="bottom")
+            p1.selectbox("저장한 스타일", list(presets) or ["(없음)"], key="style_preset_pick",
+                         disabled=not presets)
+            p2.button("불러오기", width="stretch", disabled=not presets, on_click=apply_style_preset)
+            p3.button("삭제", width="stretch", disabled=not presets, on_click=remove_style_preset)
+            q1, q2 = st.columns([3, 2], vertical_alignment="bottom")
+            q1.text_input("이름", key="style_preset_name", placeholder="예: 메이플 흰 글씨",
+                          help="같은 이름이 있으면 덮어씁니다. 작업 폴더(클라우드면 다른 PC와 공유)에 저장됩니다.")
+            q2.button("지금 스타일 저장", width="stretch", on_click=store_style_preset)
         if S.get("style_msg"):
             kind, msg = S.pop("style_msg")
             (st.success if kind == "ok" else st.error)(msg)

@@ -194,3 +194,13 @@ def _video(folder, name):
     v = folder / name
     v.write_bytes(b"x" * 10)
     return v
+
+
+def test_style_presets_copied_to_cloud(env):
+    dst = sync.sync_workspace(env["cloud"])
+    (env["local"] / "subtitle_styles.json").write_text(json.dumps({"A": {"size": 1}, "B": {"size": 2}}),
+                                                       encoding="utf-8")
+    dst.mkdir(parents=True)
+    (dst / "subtitle_styles.json").write_text(json.dumps({"B": {"size": 9}}), encoding="utf-8")
+    sync.copy_workspace(env["local"], dst, with_media=False)
+    assert json.loads((dst / "subtitle_styles.json").read_text(encoding="utf-8")) == {"A": {"size": 1}, "B": {"size": 9}}

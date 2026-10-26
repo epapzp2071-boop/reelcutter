@@ -300,3 +300,35 @@ def save_default_style(style: dict):
     f = default_style_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def style_presets_file() -> Path:
+    return workspace() / "subtitle_styles.json"    # 이름 붙여 저장한 자막 스타일 {이름: 스타일}
+
+
+def load_style_presets() -> dict[str, dict]:
+    try:
+        data = json.loads(style_presets_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_style_presets(presets: dict):
+    f = style_presets_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(presets, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def save_style_preset(name: str, style: dict):
+    """같은 이름이 있으면 덮어쓴다."""
+    name = name.strip()
+    if not name:
+        raise ValueError("스타일 이름을 입력하세요.")
+    _save_style_presets({**load_style_presets(), name: style})
+
+
+def delete_style_preset(name: str):
+    presets = load_style_presets()
+    if presets.pop(name, None) is not None:
+        _save_style_presets(presets)

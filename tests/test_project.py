@@ -118,3 +118,18 @@ def test_helpers(tmp_path):
     assert same_file(a, b) and same_file(Path("C:/사라진/a.srt"), a)
     b.write_text("22", encoding="utf-8")
     assert not same_file(a, b)
+
+
+def test_style_presets(tmp_path, monkeypatch):
+    from core import paths
+    from core.project import delete_style_preset, load_style_presets, save_style_preset
+    monkeypatch.setenv(paths.WORKSPACE_KEY, str(tmp_path / "ws"))
+    assert load_style_presets() == {}
+    save_style_preset(" 메이플 ", {"font_name": "Maplestory Light", "size": 100})
+    save_style_preset("크게", {"size": 130})
+    save_style_preset("메이플", {"font_name": "Maplestory Light", "size": 96})     # 같은 이름은 덮어씀
+    assert load_style_presets() == {"메이플": {"font_name": "Maplestory Light", "size": 96}, "크게": {"size": 130}}
+    delete_style_preset("크게")
+    assert list(load_style_presets()) == ["메이플"]
+    with pytest.raises(ValueError):
+        save_style_preset("  ", {})

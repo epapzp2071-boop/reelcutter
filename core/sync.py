@@ -208,4 +208,14 @@ def copy_workspace(src_ws: Path, dst_ws: Path, with_media: bool, progress=None, 
     style = src_ws / "subtitle_style.json"
     if style.exists() and not (dst_ws / "subtitle_style.json").exists():
         shutil.copy2(style, dst_ws / "subtitle_style.json")
+    presets = src_ws / "subtitle_styles.json"          # 저장한 스타일: 클라우드에 없는 이름만 더한다
+    if presets.exists():
+        try:
+            mine = json.loads(presets.read_text(encoding="utf-8"))
+            there = json.loads((dst_ws / "subtitle_styles.json").read_text(encoding="utf-8")) \
+                if (dst_ws / "subtitle_styles.json").exists() else {}
+            (dst_ws / "subtitle_styles.json").write_text(json.dumps({**mine, **there}, ensure_ascii=False, indent=2),
+                                                         encoding="utf-8")
+        except (OSError, ValueError):
+            pass
     return report
