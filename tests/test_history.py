@@ -124,3 +124,23 @@ def test_reel_name_and_output_path(tmp_path):
     p2 = history.output_path(d, "제목", "h7", 1247, 1289)
     assert p2 == d / "exports" / "제목 (2)" / "제목 (2).mp4"
     assert history.output_path(d, "제목", "h1", 1090, 1127) == p2
+
+
+def test_custom_export_dir(tmp_path, monkeypatch):
+    """내보내기 폴더를 정하면 그 아래 릴스 이름 폴더로, 기록은 절대 경로로 남고 다시 찾을 수 있다."""
+    from core import paths
+    d = make_project(tmp_path / "ws")
+    out_root = tmp_path / "자동 올리기"
+    monkeypatch.setenv(paths.EXPORT_KEY, str(out_root))
+    p = history.output_path(d, "제목", "h1", 10, 40)
+    assert p == out_root / "제목" / "제목.mp4"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"m")
+    history.record(d, kind="mp4", clip_id="h1", clip={"id": "h1"}, seg_s=10, seg_e=40, title="제목",
+                   options={}, style={}, mp4=p)
+    e = history.load(d)[0]
+    assert history.find_file(e["mp4"], d) == p
+    assert history.output_path(d, "제목", "h1", 10, 40) == p                 # 같은 릴스 다시 내보내기 → 같은 자리
+    assert history.output_path(d, "제목", "h2", 50, 90).name == "제목 (2).mp4"  # 다른 릴스는 비켜감
+    monkeypatch.delenv(paths.EXPORT_KEY)
+    assert history.output_path(d, "새 제목", "h3", 0, 9) == d / "exports" / "새 제목" / "새 제목.mp4"   # 기본으로

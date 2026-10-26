@@ -180,6 +180,23 @@ def pick_folder() -> str | None:
     return r.stdout.decode("utf-8").strip() or None
 
 
+def set_export_dir(folder: str | None):
+    """내보내기 폴더를 이 PC의 .env에 저장 (None이면 기본 = 작업 폴더의 exports/)."""
+    if folder:
+        try:
+            sync.check_writable(Path(folder))
+        except OSError as e:
+            S.export_dir_msg = str(e)
+            return
+    paths.save_env(paths.EXPORT_KEY, str(Path(folder)) if folder else None)
+
+
+def pick_export_dir():
+    p = pick_folder()
+    if p:
+        set_export_dir(p)
+
+
 def relink_one(old: str, label: str):
     kind = "srt" if label == "자막 SRT" else "font" if label == "자막 폰트" else "media"
     p = pick_file(kind)
@@ -1756,9 +1773,20 @@ def page_edit():
 
     # 내보내기
     st.subheader("내보내기")
+    custom_dir = bool(os.environ.get(paths.EXPORT_KEY, "").strip())
+    d1, d2, d3 = st.columns([4, 1, 1], vertical_alignment="center")
+    d1.markdown(f"**내보내기 폴더**: `{paths.export_root(pj.dir)}`" + ("" if custom_dir else " (작업 폴더 안, 기본)"))
+    d2.button("폴더 바꾸기…", width="stretch", on_click=pick_export_dir,
+              help="이 PC에서 내보내는 모든 릴스를 이 폴더 아래 릴스 이름 폴더에 저장합니다.")
+    d3.button("기본으로", width="stretch", disabled=not custom_dir, on_click=set_export_dir, args=(None,))
+    if S.get("export_dir_msg"):
+        st.error(S.pop("export_dir_msg"))
     st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)"
                + (f" — '{base_name}' 이름은 다른 릴스가 쓰고 있어 번호를 붙였습니다." if title != base_name else ""))
-    if st.button("mp4 + SRT 내보내기", type="primary"):
+    if not burn and in_seg:
+        st.warning("**'자막 입히기'가 꺼져 있어 영상에 자막이 들어가지 않습니다** (자막은 .srt 파일로만 따로 저장). "
+                   "자막을 넣으려면 위 **영상 옵션**에서 켜세요.")
+    if st.button("mp4 + SRT 내보내기" if burn or not in_seg else "mp4 + SRT 내보내기 (자막 없이)", type="primary"):
         bar = st.progress(0.0, "내보내는 중…")
         try:
             res = export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, out, opts,

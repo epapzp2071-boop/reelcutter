@@ -8,6 +8,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / ".env"
 WORKSPACE_KEY = "REELCUTTER_WORKSPACE"
 CACHE_KEY = "REELCUTTER_CACHE"
+EXPORT_KEY = "REELCUTTER_EXPORT_DIR"     # 내보낸 릴스를 둘 폴더 (비우면 작업 폴더의 exports/)
+
+
+def export_root(project_dir: Path) -> Path:
+    """내보내기 폴더. 이 PC의 .env에 정해 두면 그곳(릴스마다 하위 폴더), 아니면 <프로젝트>/exports."""
+    v = os.environ.get(EXPORT_KEY, "").strip().strip('"')
+    return Path(v) if v else Path(project_dir) / "exports"
 
 
 def default_workspace() -> Path:

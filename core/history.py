@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
+from core import paths
 from core.project import safe_name, workspace
 
 HISTORY = "history.json"
@@ -39,14 +40,15 @@ def _same_reel(entry: dict, clip_id: str, seg_s: float, seg_e: float) -> bool:
 
 def output_path(project_dir: Path, name: str, clip_id: str, seg_s: float, seg_e: float,
                 own_files=()) -> Path:
-    """exports/<이름>/<이름>.mp4. 다른 릴스가 이미 쓰는 이름이면 '이름 (2)'…로 (덮어쓰지 않게).
-    같은 릴스를 다시 내보내거나, 이 릴스가 저장해 둔 썸네일(own_files)만 있는 폴더면 그대로 쓴다."""
+    """<내보내기 폴더>/<이름>/<이름>.mp4 (기본 exports/, paths.export_root). 다른 릴스가 이미 쓰는 이름이면
+    '이름 (2)'…로 (덮어쓰지 않게). 같은 릴스를 다시 내보내거나, 이 릴스가 저장해 둔 썸네일(own_files)만 있는 폴더면 그대로 쓴다."""
     project_dir = Path(project_dir)
+    root = paths.export_root(project_dir)
     items = [x for x in load(project_dir) if x.get("kind") == "mp4" and x.get("mp4")]
     own = {str(Path(f)) for f in own_files if f}
     for n in range(1, 100):
         nm = name if n == 1 else f"{name} ({n})"
-        folder = project_dir / "exports" / nm
+        folder = root / nm
         p = folder / f"{nm}.mp4"
         owners = [x for x in items if resolve(x["mp4"], project_dir) == p]
         if owners:
@@ -56,7 +58,7 @@ def output_path(project_dir: Path, name: str, clip_id: str, seg_s: float, seg_e:
         files = [f for f in folder.iterdir() if f.is_file()] if folder.is_dir() else []
         if all(str(f) in own for f in files):          # 비었거나 이 릴스의 썸네일만 있음
             return p
-    return project_dir / "exports" / f"{name}_{seg_s:.0f}-{seg_e:.0f}" / f"{name}_{seg_s:.0f}-{seg_e:.0f}.mp4"
+    return root / f"{name}_{seg_s:.0f}-{seg_e:.0f}" / f"{name}_{seg_s:.0f}-{seg_e:.0f}.mp4"
 
 
 def thumbnail_path(mp4: Path) -> Path:
@@ -86,9 +88,11 @@ def find_file(entry_path: str | None, project_dir: Path) -> Path | None:
     p = resolve(entry_path, project_dir)
     if p is None or p.exists():
         return p
-    exports = Path(project_dir) / "exports"
-    found = next((f for f in exports.rglob(p.name) if f.is_file()), None) if exports.is_dir() else None
-    return found or p
+    for exports in dict.fromkeys([Path(project_dir) / "exports", paths.export_root(project_dir)]):
+        found = next((f for f in exports.rglob(p.name) if f.is_file()), None) if exports.is_dir() else None
+        if found:
+            return found
+    return p
 
 
 def load(project_dir: Path) -> list[dict]:
