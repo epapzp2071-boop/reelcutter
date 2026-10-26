@@ -63,9 +63,19 @@ def play_res(aspect: str, src_w: int | None, src_h: int | None):
     return round(REF_H * src_w / src_h), REF_H
 
 
-def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = REF_H, raw: bool = False) -> str:
-    """events: [(start, end, text)] (text 안 줄바꿈은 \\n). raw=True면 text가 이미 ASS 문법(색 바꿈 태그 등)."""
-    st = style
+EFFECTS = {"none": "없음", "fade": "서서히 나타나기", "pop": "톡 튀어나오기"}
+
+
+def effect_tag(effect: str | None) -> str:
+    """자막 한 줄에 붙이는 ASS 효과 태그."""
+    if effect == "fade":
+        return r"{\fad(250,200)}"
+    if effect == "pop":
+        return r"{\fscx70\fscy70\t(0,160,\fscx100\fscy100)}"
+    return ""
+
+
+def _style_line(name: str, st: SubtitleStyle, play_w: int, play_h: int) -> str:
     k = play_h / REF_H
     if st.box:
         # BorderStyle 3: 테두리 대신 불투명 박스. 박스 색은 OutlineColour, 여백은 Outline 값
@@ -76,21 +86,74 @@ def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = RE
         outline_c, back_c = ass_color(st.outline_color), ass_color("#000000", 0.5)
     margin_lr = round(play_w * st.margin_x / 100)
     margin_v = round(play_h * st.position / 100)
-    head = [
+    return (f"Style: {name},{st.font_name},{st.size * k:.1f},{ass_color(st.color)},{ass_color(st.color)},"
+            f"{outline_c},{back_c},{-1 if st.bold else 0},0,0,0,100,100,0,0,{border},{outline:.1f},{shadow:.1f},2,"
+            f"{margin_lr},{margin_lr},{margin_v},1")
+
+
+def _ass_head(style_lines: list[str], play_w: int, play_h: int) -> list[str]:
+    return [
         "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {play_w}", f"PlayResY: {play_h}",
         "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
         "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{st.font_name},{st.size * k:.1f},{ass_color(st.color)},{ass_color(st.color)},"
-        f"{outline_c},{back_c},{-1 if st.bold else 0},0,0,0,100,100,0,0,{border},{outline:.1f},{shadow:.1f},2,"
-        f"{margin_lr},{margin_lr},{margin_v},1",
+        *style_lines,
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+
+
+def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = REF_H, raw: bool = False) -> str:
+    """events: [(start, end, text)] (text 안 줄바꿈은 \\n). raw=True면 text가 이미 ASS 문법(색 바꿈 태그 등)."""
+    head = _ass_head([_style_line("Default", style, play_w, play_h)], play_w, play_h)
     body = [f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Default,,0,0,0,,{t if raw else ass_text(t)}" for s, e, t in events]
     return "\n".join(head + body) + "\n"
+
+
+def build_ass_layers(events, layers: list[dict], play_w: int = 1080, play_h: int = REF_H) -> str:
+    """여러 자막 레이어. layers: [{"id", "style": SubtitleStyle, "effect", "raw", "z"}] (id "main" = 기본 자막).
+    events: [(start, end, text, layer_id)]. raw 레이어의 text는 이미 ASS 문법(강조색 태그 등)."""
+    names = {L["id"]: ("Default" if L["id"] == "main" else f"L{i}") for i, L in enumerate(layers)}
+    by_id = {L["id"]: L for L in layers}
+    head = _ass_head([_style_line(names[L["id"]], L["style"], play_w, play_h) for L in layers], play_w, play_h)
+    body = []
+    for s, e, t, lid in events:
+        L = by_id.get(lid) or by_id["main"]
+        text = t if L.get("raw") else ass_text(t)
+        body.append(f"Dialogue: {L.get('z', 0)},{ass_time(s)},{ass_time(e)},{names[L['id']]},,0,0,0,,"
+                    f"{effect_tag(L.get('effect'))}{text}")
+    return "\n".join(head + body) + "\n"
+
+
+MARK = "*"
+
+
+def ass_bgr(hex_rgb: str) -> str:
+    h = hex_rgb.lstrip("#")
+    return (h[4:6] + h[2:4] + h[0:2]).upper()
+
+
+def title_markup(text: str, style: SubtitleStyle, highlight: str) -> str:
+    """제목 → 줄나눔 + ASS 강조색 태그. `*`로 감싼 부분만 highlight 색 (줄이 바뀌어도 이어짐)."""
+    from core.subtitles import split_for_reels
+    screens = split_for_reels([(0.0, 10.0, text.replace("||", "|"))], style.max_chars, 99)
+    wrapped = "\n".join(s.text for s in screens)
+    on = "{\\c&H" + ass_bgr(highlight) + "&}"
+    off = "{\\c&H" + ass_bgr(style.color) + "&}"
+    out, inside = [], False
+    for i, part in enumerate(wrapped.split(MARK)):
+        if i:
+            inside = not inside
+            out.append(on if inside else off)
+        out.append(ass_text(part))
+    return "".join(out)
+
+
+def plain_markup(text: str) -> str:
+    """강조 기호(*)·줄바꿈 기호(|)를 뺀 글자 (캡컷 텍스트용, 줄바꿈은 \\n)."""
+    return text.replace(MARK, "").replace("||", "\n").replace("|", "\n")
 
 
 # ── 폰트 목록 ────────────────────────────────────────────────────

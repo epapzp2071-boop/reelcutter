@@ -76,3 +76,22 @@ def test_text_position():
     p = text_params(SubtitleStyle(position=20.0, size=72), 1080, 1920, lines=2)
     assert -1 < p["clip_settings"].transform_y < -0.4             # 화면 아래쪽
     assert "border" in p and "background" not in p
+
+
+def test_draft_with_layers(media, tmp_path):
+    """자막 레이어: 줄마다 고른 스타일은 '자막' 트랙에, 고정 문구는 레이어마다 따로 트랙 (강조 기호는 빼고)."""
+    from core.export import line_key
+    main = media[0]
+    subs = [(1.0, 3.0, "첫 자막"), (5.0, 7.0, "둘째 자막")]
+    big = {"id": "big", "kind": "subs", "style": SubtitleStyle(size=120, color="#FFE400").to_dict()}
+    ttl = {"id": "ttl", "kind": "text", "text": "남자가 *연애하면*|살찌는 이유", "start": None, "end": None,
+           "style": SubtitleStyle(position=75.0).to_dict()}
+    r = export_capcut(main, 0.0, 8.0, [], subs, "레이어 릴스",
+                      ExportOptions(layers=[big, ttl], line_layers={line_key(5.0): "big"}), draft_dir=tmp_path)
+    c, t = tracks(r["path"])
+    assert len(t["자막"]) == 2 and len(t["문구 ttl"]) == 1
+    seg = t["문구 ttl"][0]
+    assert seg["target_timerange"] == {"start": 0, "duration": 8_000_000}           # 영상 내내
+    mats = {m["id"]: m for m in c["materials"]["texts"]}
+    content = json.loads(mats[seg["material_id"]]["content"])["text"]
+    assert content == "남자가 연애하면\n살찌는 이유"

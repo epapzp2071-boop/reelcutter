@@ -7,10 +7,7 @@ from pathlib import Path
 
 from core import ffmpeg_utils
 from core.export import ExportOptions, _layout, _prepare_subs, media_info_any, output_size, to_sdr
-from core.style import SubtitleStyle, ass_text, build_ass, play_res
-from core.subtitles import split_for_reels
-
-MARK = "*"
+from core.style import MARK, SubtitleStyle, ass_bgr, build_ass, play_res, title_markup  # noqa: F401 (다른 모듈이 여기서 가져다 씀)
 
 
 def default_title_style(base: SubtitleStyle | None = None) -> SubtitleStyle:
@@ -42,27 +39,6 @@ class Thumbnail:
         if not d or "style" not in d:
             th.style = default_title_style(base_style).to_dict()
         return th
-
-
-def title_markup(text: str, style: SubtitleStyle, highlight: str) -> str:
-    """제목 → 줄나눔 + ASS 강조색 태그. `*`로 감싼 부분만 highlight 색 (줄이 바뀌어도 이어짐)."""
-    screens = split_for_reels([(0.0, 10.0, text.replace("||", "|"))], style.max_chars, 99)
-    wrapped = "\n".join(s.text for s in screens)
-    h = highlight.lstrip("#")
-    on = "{\\c&H" + (h[4:6] + h[2:4] + h[0:2]).upper() + "&}"
-    off = "{\\c&H" + ass_bgr(style.color) + "&}"
-    out, inside = [], False
-    for i, part in enumerate(wrapped.split(MARK)):
-        if i:
-            inside = not inside
-            out.append(on if inside else off)
-        out.append(ass_text(part))
-    return "".join(out)
-
-
-def ass_bgr(hex_rgb: str) -> str:
-    h = hex_rgb.lstrip("#")
-    return (h[4:6] + h[2:4] + h[0:2]).upper()
 
 
 def render_thumbnail(out: Path, th: Thumbnail, o: ExportOptions | None = None, src: Path | None = None,

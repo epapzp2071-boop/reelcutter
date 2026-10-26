@@ -8,7 +8,7 @@ from pathlib import Path
 
 from core import ffmpeg_utils
 from core.compose import Ending, Insert, Overlay, Plan, is_image
-from core.style import SubtitleStyle, build_ass, play_res
+from core.style import SubtitleStyle, build_ass_layers, play_res, title_markup
 from core.subtitles import split_for_reels, write_srt
 from core.timeline import segment_subs
 
@@ -30,6 +30,10 @@ class ExportOptions:
     preset: str = "medium"
     hdr_tonemap: str = "mobius"    # HDR(휴대폰 HLG 등) 원본을 일반 화면용으로 바꾸는 방식: "mobius"(자연스럽게) | "hable"(차분하게)
     speed: float = 1.0             # 배속 (영상 전체). 소리는 음높이 유지(atempo)
+    # 자막 레이어 (릴스마다 clip["layers"]): kind "subs"(자막 줄에 고를 수 있는 스타일) | "text"(고정 문구)
+    layers: list = field(default_factory=list)
+    line_layers: dict = field(default_factory=dict)   # {line_key(원본 시작): 레이어 id} — 없으면 기본 자막
+    main_effect: str = "none"      # 기본 자막 효과 (core.style.EFFECTS)
 
 
 def to_sdr(info: dict, o: ExportOptions) -> str:
@@ -73,26 +77,67 @@ def output_size(o: ExportOptions, src_w: int | None, src_h: int | None):
     return round(src_w * h / src_h / 2) * 2, h
 
 
-def clip_subs(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None):
-    """구간 자막: 구간 기준 이동 + 컷 적용 + 릴스용 줄나눔 + 끼워넣기만큼 밀기 (+ 엔딩 자막).
-    subs: [(s, e, text)] 원본 기준. 반환은 최종 영상 시간(배속 적용 후)."""
-    main = split_for_reels(segment_subs(subs, plan.seg_s, plan.seg_e, plan.cuts),
-                           o.style.max_chars, o.style.max_lines)
-    events = plan.map_events([s.as_tuple() for s in main])
+def line_key(start: float) -> str:
+    """자막 줄 → 레이어 지정(line_layers)의 키: 원본 기준 시작 시간."""
+    return f"{float(start):.2f}"
+
+
+def layer_list(o: ExportOptions) -> list[dict]:
+    """ASS·캡컷에 쓰는 레이어 목록. 맨 앞은 기본 자막(id "main"), 고정 문구는 자막 위(z가 큼)."""
+    out = [{"id": "main", "kind": "subs", "style": o.style, "effect": o.main_effect, "raw": False, "z": 0}]
+    for i, L in enumerate(o.layers or []):
+        if not L.get("enabled", True):
+            continue
+        text = L.get("kind") == "text"
+        out.append({"id": L["id"], "kind": L.get("kind", "subs"), "style": SubtitleStyle.from_dict(L.get("style")),
+                    "effect": L.get("effect", "none"), "raw": text, "z": (20 if text else 1) + i,
+                    "text": L.get("text", ""), "highlight": L.get("highlight", "#FFE400"),
+                    "start": L.get("start"), "end": L.get("end")})
+    return out
+
+
+def clip_events(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None):
+    """구간 자막 + 고정 문구: [(s, e, text, layer_id)] 최종 영상 시간(배속·엔딩 적용 후).
+    자막 줄마다 지정한 레이어(o.line_layers)의 스타일로 줄을 나눈다. 고정 문구 text는 강조 표시(*·|)가 남은 원문."""
+    layers = layer_list(o)
+    styles = {L["id"]: L["style"] for L in layers}
+    sub_ids = {L["id"] for L in layers if L["kind"] == "subs"}
+    groups: dict[str, list] = {}
+    for row in subs:
+        lid = (o.line_layers or {}).get(line_key(row[0]), "main")
+        groups.setdefault(lid if lid in sub_ids else "main", []).append(tuple(row[:3]))
     sp = o.speed or 1.0                                  # 배속이면 최종 영상 시간 = 릴스 시간 / 배속
-    if sp != 1.0:
-        events = [(round(a / sp, 3), round(b / sp, 3), t) for a, b, t in events]
-    if not (ending and ending.active):
-        return events
-    e0, e1 = ending.window(plan.length / sp)
-    rows = [(float(a), float(b), str(t)) for a, b, t in ending.subs if str(t or "").strip() and float(b) > float(a)]
-    if ending.mode == "over" and rows:                   # 엔딩 자막이 있으면 그동안 본편 자막은 내린다
-        events = [(a, round(min(b, e0), 3), t) for a, b, t in events if a < e0 - 0.2]
-    for x in split_for_reels(rows, o.style.max_chars, o.style.max_lines):
-        a, b = round(e0 + x.start, 3), round(min(e1, e0 + x.end), 3)
-        if b - a >= 0.2:
-            events.append((a, b, x.text))
-    return sorted(events)
+    events = []
+    for lid, rows in groups.items():
+        st = styles[lid]
+        main = split_for_reels(segment_subs(rows, plan.seg_s, plan.seg_e, plan.cuts), st.max_chars, st.max_lines)
+        for a, b, t in plan.map_events([s.as_tuple() for s in main]):
+            events.append((round(a / sp, 3), round(b / sp, 3), t, lid) if sp != 1.0 else (a, b, t, lid))
+    total = plan.length / sp
+    if ending and ending.active:
+        e0, e1 = ending.window(total)
+        total = e1
+        rows = [(float(a), float(b), str(t)) for a, b, t in ending.subs if str(t or "").strip() and float(b) > float(a)]
+        if ending.mode == "over" and rows:               # 엔딩 자막이 있으면 그동안 본편 자막은 내린다
+            events = [(a, round(min(b, e0), 3), t, lid) for a, b, t, lid in events if a < e0 - 0.2]
+        for x in split_for_reels(rows, o.style.max_chars, o.style.max_lines):
+            a, b = round(e0 + x.start, 3), round(min(e1, e0 + x.end), 3)
+            if b - a >= 0.2:
+                events.append((a, b, x.text, "main"))
+    for L in layers:                                     # 고정 문구: 비워 두면 처음부터 / 끝까지
+        if L["kind"] != "text" or not L["text"].strip():
+            continue
+        a = max(0.0, float(L["start"] or 0.0))
+        b = min(total, float(L["end"])) if L["end"] not in (None, "") else total
+        if b - a >= 0.1:
+            events.append((round(a, 3), round(b, 3), L["text"], L["id"]))
+    return sorted(events, key=lambda x: (x[0], x[1], x[3]))
+
+
+def clip_subs(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None):
+    """말 자막만 [(s, e, text)] (고정 문구 제외) — SRT·캡컷 자막·화면의 자막 표용."""
+    text_ids = {L["id"] for L in layer_list(o) if L["kind"] == "text"}
+    return [(a, b, t) for a, b, t, lid in clip_events(subs, plan, o, ending) if lid not in text_ids]
 
 
 def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main: bool) -> list[str]:
@@ -246,17 +291,27 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
 
 
 def _prepare_subs(work: Path, events, o: ExportOptions, info: dict):
-    """작업 폴더에 clip.ass (+ 폰트 파일 복사). 반환: (subs_file, fonts_dir)."""
+    """작업 폴더에 clip.ass (+ 레이어들이 쓰는 폰트 파일 복사). events: [(s, e, text)] 또는 [(s, e, text, layer_id)].
+    반환: (subs_file, fonts_dir)."""
     if not (o.burn_subs and events):
         return None, None
     pw, ph = play_res(o.aspect, info.get("width"), info.get("height"))
-    (work / SUB_FILE).write_text(build_ass(events, o.style, pw, ph), encoding="utf-8")
-    ff = o.style.font_file
-    if ff and Path(ff).is_file():
-        (work / FONT_DIR).mkdir(exist_ok=True)
-        shutil.copyfile(ff, work / FONT_DIR / ("font" + Path(ff).suffix.lower()))
-        return SUB_FILE, FONT_DIR
-    return SUB_FILE, None
+    layers = layer_list(o)
+    by_id = {L["id"]: L for L in layers}
+    rows = []
+    for ev in events:
+        L = by_id.get(ev[3] if len(ev) > 3 else "main", by_id["main"])
+        text = title_markup(ev[2], L["style"], L["highlight"]) if L["raw"] else ev[2]   # 고정 문구: *강조*·| 줄바꿈
+        rows.append((ev[0], ev[1], text, L["id"]))
+    (work / SUB_FILE).write_text(build_ass_layers(rows, layers, pw, ph), encoding="utf-8")
+    fonts = list(dict.fromkeys(L["style"].font_file for L in layers
+                               if L["style"].font_file and Path(L["style"].font_file).is_file()))
+    if not fonts:
+        return SUB_FILE, None
+    (work / FONT_DIR).mkdir(exist_ok=True)
+    for i, ff in enumerate(fonts):                       # libass는 파일 이름이 아니라 폰트 안의 이름으로 찾는다
+        shutil.copyfile(ff, work / FONT_DIR / (f"font{i}" + Path(ff).suffix.lower()))
+    return SUB_FILE, FONT_DIR
 
 
 def media_info_any(path) -> dict:
@@ -291,8 +346,10 @@ def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path
         total = ending.window(total)[1]
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    events = clip_subs(subs or [], plan, o, ending)
-    out_srt = write_srt(events, out_mp4.with_suffix(".srt"))
+    events = clip_events(subs or [], plan, o, ending)
+    text_ids = {L["id"] for L in layer_list(o) if L["kind"] == "text"}
+    out_srt = write_srt([(a, b, t) for a, b, t, lid in events if lid not in text_ids],   # SRT는 말 자막만
+                        out_mp4.with_suffix(".srt"))
 
     with tempfile.TemporaryDirectory(prefix="reelcutter_") as work:
         work = Path(work)
@@ -331,14 +388,21 @@ def audio_clip(src: Path, start: float, end: float, cache_dir: Path, pad: float 
 
 
 def render_style_frame(src: Path, t: float, text: str, out_png: Path, o: ExportOptions | None = None,
-                       ffmpeg: str | None = None) -> Path:
-    """스타일 확인용: 원본 t초 장면 한 장에 text(줄나눔 적용)를 입혀 PNG로. 영상 인코딩 없이 빠르다."""
+                       ffmpeg: str | None = None, layer_id: str = "main", with_texts: bool = True) -> Path:
+    """스타일 확인용: 원본 t초 장면 한 장에 text(layer_id 레이어 스타일, 줄나눔 적용)를 입혀 PNG로.
+    with_texts면 고정 문구 레이어도 함께 (최종 화면 구성 확인). 영상 인코딩 없이 빠르다."""
     o = replace(o or ExportOptions(), burn_subs=True)
     src, out_png = Path(src), Path(out_png)
     info = ffmpeg_utils.media_info(src)
     t = max(0.0, min(t, max(0.0, (info["duration"] or t) - 0.1)))
-    lines = split_for_reels([(0.0, 10.0, text)], o.style.max_chars, o.style.max_lines)
-    events = [(0.0, 10.0, lines[0].text)] if lines else []
+    layers = layer_list(o)
+    L = next((x for x in layers if x["id"] == layer_id), layers[0])
+    events = []
+    if L["kind"] == "subs":
+        lines = split_for_reels([(0.0, 10.0, text)], L["style"].max_chars, L["style"].max_lines)
+        events += [(0.0, 10.0, lines[0].text, L["id"])] if lines else []
+    events += [(0.0, 10.0, x["text"], x["id"]) for x in layers
+               if x["kind"] == "text" and x["text"].strip() and (with_texts or x["id"] == layer_id)]
     W, H = output_size(o, info.get("width"), info.get("height"))
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="reelcutter_") as work:

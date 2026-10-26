@@ -2,7 +2,8 @@
 영상을 미리 합치지 않고 타임라인 그대로 옮겨서 캡컷에서 계속 고칠 수 있게 한다.
   트랙 '본편'   : 원본 조각(무음·직접 컷 적용) + 끼워넣기, 배속 적용
   트랙 '덮기'   : 화면 덮기(B롤), 소리 없음
-  트랙 '자막'   : 자막 한 줄 = 텍스트 하나 (스타일은 비슷하게 옮김, 폰트는 캡컷 기본)
+  트랙 '자막'   : 자막 한 줄 = 텍스트 하나 (줄마다 고른 레이어 스타일을 비슷하게 옮김, 폰트는 캡컷 기본)
+  트랙 '문구 …' : 고정 문구 레이어마다 하나 (썸네일 제목을 영상 내내 위에 두기 등)
   트랙 '엔딩 목소리': 엔딩 멘트 녹음 (엔딩 동안 본편 소리는 줄임)
 실패해도 mp4/SRT 내보내기에는 영향이 없다 (원칙 3). 생성된 초안은 Windows용 캡컷에서 연다.
 pycapcut(https://github.com/GuanYixuan/pyCapCut)은 저장소에 라이선스 표기가 없어 코드를 복사하지 않고 설치해서만 쓴다."""
@@ -11,7 +12,8 @@ from pathlib import Path
 
 from core import ffmpeg_utils
 from core.compose import Ending, Insert, Overlay, Plan, is_image
-from core.export import ExportOptions, clip_subs, output_size, to_sdr
+from core.export import ExportOptions, clip_events, layer_list, output_size, to_sdr
+from core.style import plain_markup
 
 SEC = 1_000_000                       # 캡컷 시간 단위: 마이크로초 (원칙 5)
 
@@ -202,16 +204,25 @@ def export_capcut(src: Path, seg_s: float, seg_e: float, cuts, subs, draft_name:
                 last_end = seg.end
                 counts["overlay"] += 1
 
-        last_end = 0
-        for s, e, text in clip_subs(subs or [], plan, o, ending):   # 이미 배속·엔딩 적용된 최종 시간
-            start = max(_us(s), last_end)
+        layers = {L["id"]: L for L in layer_list(o)}
+        last_end: dict[str, int] = {}
+        for s, e, text, lid in clip_events(subs or [], plan, o, ending):   # 이미 배속·엔딩 적용된 최종 시간
+            L = layers.get(lid, layers["main"])
+            track = "자막" if L["kind"] == "subs" else f"문구 {lid}"     # 고정 문구는 레이어마다 따로 (겹쳐도 됨)
+            if track not in last_end:
+                if track != "자막":
+                    script.add_track(cc.TrackType.text, track, relative_index=len(last_end) + 1)
+                last_end[track] = 0
+            if L["kind"] == "text":
+                text = plain_markup(text)
+            start = max(_us(s), last_end[track])
             dur = _us(e) - start
             if dur <= 0:
                 continue
             seg = cc.TextSegment(text, cc.Timerange(start, dur),
-                                 **text_params(o.style, W, H, text.count("\n") + 1))
-            script.add_segment(seg, "자막")
-            last_end = start + dur
+                                 **text_params(L["style"], W, H, text.count("\n") + 1))
+            script.add_segment(seg, track)
+            last_end[track] = start + dur
             counts["text"] += 1
 
         script.save()

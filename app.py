@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,11 +23,11 @@ from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project, list_projects
 from core.project import (delete_style_preset, load_default_style, load_style_presets, same_file,
                           save_default_style, save_style_preset)
-from core.style import SubtitleStyle, list_fonts, read_font_faces
+from core.style import EFFECTS, SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
-from core.export import clip_subs, media_info_any
+from core.export import clip_subs, layer_list, line_key, media_info_any
 from core.thumbnail import Thumbnail, render_thumbnail
 from core.timeline import merge_cuts
 
@@ -266,7 +267,7 @@ except FFmpegError as e:
 # ── ③ 제작 기록 · 정리 (영상을 불러오지 않아도 볼 수 있음) ─────────────
 
 OPT_DEFAULTS = {"opt_aspect": "9:16", "opt_fill": "crop", "opt_fps": "30", "opt_burn": True, "opt_hdr": "mobius"}
-CLIP_WIDGET_PREFIXES = ("s_", "e_", "end_", "th_", "speed_", "sub_editor_", "sty_sample_", "capcut_name_")
+CLIP_WIDGET_PREFIXES = ("s_", "e_", "end_", "th_", "speed_", "sub_editor_", "sty_sample_", "capcut_name_", "ly_")
 
 
 def _project_json(d: Path) -> dict:
@@ -348,6 +349,8 @@ def delete_record(project_dir: str, entry_id: str):
 
 def clip_summary(clip: dict) -> str:
     bits = []
+    if clip.get("layers"):
+        bits.append(f"자막 레이어 {len(clip['layers'])}")
     if clip.get("speed", 1.0) != 1.0:
         bits.append(f"배속 {clip['speed']:g}x")
     if clip.get("inserts"):
@@ -1091,6 +1094,7 @@ def _sub_apply(sel, seg_s, seg_e, op, target, *args):
             S.sub_msg = "끝 시간이 시작보다 뒤여야 합니다."
             return
         new_all, focus = sub_edit.update(allsubs, i, start=s, end=e)
+        _move_line_layer(allsubs[i][0], s)              # 이 줄의 레이어 지정도 새 시작 시간으로
     else:
         fn = {"split": sub_edit.split, "line": sub_edit.line_break, "merge": sub_edit.merge_next,
               "add": sub_edit.insert_after, "delete": sub_edit.delete}[op]
@@ -1136,18 +1140,20 @@ def _sub_picked():
 
 def subtitle_frames(s: float, e: float, text: str, opts: ExportOptions) -> list[tuple]:
     """자막 하나가 영상에서 보이는 모습: 화면 나눔(글자 수·줄 수·||)대로 나눈 조각마다 그 시점 장면 한 장.
-    인코딩 없이 그림 한 장씩(약 0.5초), 같은 내용은 style_preview 폴더에 남겨 다시 쓴다."""
-    style = opts.style
-    o = ExportOptions(aspect=opts.aspect, fill=opts.fill, style=style, hdr_tonemap=opts.hdr_tonemap,
-                      width=540, height=960)
+    인코딩 없이 그림 한 장씩(약 0.5초), 같은 내용은 style_preview 폴더에 남겨 다시 쓴다.
+    그 줄에 고른 레이어의 모양으로, 고정 문구 레이어도 함께 그린다."""
+    o = replace(opts, width=540, height=960)
+    layer = next((L for L in layer_list(o) if L["id"] == o.line_layers.get(line_key(s)) and L["kind"] == "subs"),
+                 None)
+    lid, style = (layer["id"], layer["style"]) if layer else ("main", o.style)
     out = []
     for c in split_for_reels([(s, e, text)], style.max_chars, style.max_lines):
         t = round((c.start + c.end) / 2, 2)
-        key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, style.to_dict()],
-                                     ensure_ascii=False).encode()).hexdigest()[:12]
+        key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
+                                      lid, o.layers, o.main_effect], ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
-            render_style_frame(Path(pj.source_video), t, c.text, png, o)
+            render_style_frame(Path(pj.source_video), t, c.text, png, o, layer_id=lid)
         out.append((c, png))
     return out
 
@@ -1166,12 +1172,17 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
         pick = f"sub_pick_{sel}"
         if S.get(pick, 0) != _pick_index(pick, len(seg)):
             S[pick] = _pick_index(pick, len(seg))
+        rclip = _clip_of(sel)
+        sub_layers = {L["id"]: L.get("name") or "레이어" for L in _sub_layers(rclip)}
+        line_layers = rclip.get("line_layers") or {}
+        mark = lambda j: "◆ " if line_layers.get(line_key(seg[j][0])) in sub_layers else ""   # noqa: E731
         left, right, look = st.columns([2, 3, 1.5])
         with left:
-            st.caption("자막을 누르면 오른쪽에서 듣고 고칠 수 있습니다. 시간은 **릴스 기준**.")
+            st.caption("자막을 누르면 오른쪽에서 듣고 고칠 수 있습니다. 시간은 **릴스 기준**."
+                       + (" ◆ = 기본이 아닌 레이어" if sub_layers else ""))
             with st.container(height=420):
                 st.radio("자막", list(range(len(seg))), key=pick, label_visibility="collapsed", on_change=_sub_picked,
-                         format_func=lambda j: f"{plan.view_of_orig(seg[j][0]):5.1f}초 · "
+                         format_func=lambda j: mark(j) + f"{plan.view_of_orig(seg[j][0]):5.1f}초 · "
                                                + (seg[j][2].replace(" || ", " ⏎⏎ ").replace(" | ", " ⏎ ")[:40]))
         j = _pick_index(pick, len(seg))
         S[f"{pick}_last"] = j
@@ -1209,6 +1220,22 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
                             on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", seg[j], sk, ek))
             c2.number_input("끝 (원본 초)", 0.0, None, float(e), 0.05, format="%.2f", key=ek,
                             on_change=_sub_apply, args=(sel, seg_s, seg_e, "time", seg[j], sk, ek))
+            if sub_layers:                              # 이 줄의 모양 (자막 레이어에서 만든 것 중)
+                cur = line_layers.get(line_key(s))
+                cur = cur if cur in sub_layers else "main"
+                lk = f"sub_layer_{sel}_{i}_{ver}"
+                v = st.selectbox("이 자막의 레이어", ["main"] + list(sub_layers), key=lk,
+                                 index=(["main"] + list(sub_layers)).index(cur),
+                                 format_func=lambda x: "기본 자막" if x == "main" else sub_layers[x])
+                if v != cur:
+                    m = rclip.setdefault("line_layers", {})
+                    if v == "main":
+                        m.pop(line_key(s), None)
+                    else:
+                        m[line_key(s)] = v
+                    S.pop("preview", None)
+                    save()
+                    st.rerun()
             if S.get("sub_msg"):
                 st.warning(S.pop("sub_msg"))
 
@@ -1735,6 +1762,186 @@ def copy_as_candidate(sel, seg_s, seg_e):
     S.copy_msg = f"'{title}' 후보로 복사했습니다. 썸네일은 이 릴스용으로 다시 저장하세요."
 
 
+# ── 자막 레이어: 줄마다 다른 모양 / 영상 내내 위에 떠 있는 문구 ──────────────
+
+def _clip_of(sel: str) -> dict:
+    return next((h for h in pj.highlights if h["id"] == sel), None) or pj.custom_clip
+
+
+def _sub_layers(clip: dict) -> list[dict]:
+    """자막 줄에 고를 수 있는 레이어 (기본 자막 제외)."""
+    return [L for L in clip.get("layers") or [] if L.get("kind") == "subs"]
+
+
+def _add_layer(sel: str, kind: str):
+    clip = _clip_of(sel)
+    layers = clip.setdefault("layers", [])
+    base = current_style().to_dict()
+    lid = uuid.uuid4().hex[:6]
+    if kind == "subs":
+        n = len(_sub_layers(clip)) + 1
+        L = {"id": lid, "kind": "subs", "name": f"자막 레이어 {n}", "effect": "none", "enabled": True,
+             "style": {**base, "color": "#FFE400", "size": round(base["size"] * 1.15)}}
+    elif kind == "thumb":                               # 썸네일 제목을 영상 내내 화면 위쪽에
+        th = Thumbnail.from_dict(clip.get("thumbnail"), current_style())
+        st_ = {**th.style, "position": 72.0, "size": round(th.style.get("size", 130) * 0.75)}
+        L = {"id": lid, "kind": "text", "name": "썸네일 제목", "text": th.text, "highlight": th.highlight,
+             "start": None, "end": None, "effect": "none", "enabled": True, "style": st_}
+    else:
+        L = {"id": lid, "kind": "text", "name": "고정 문구", "text": "여기에 *문구*를 쓰세요", "highlight": "#FFE400",
+             "start": None, "end": None, "effect": "none", "enabled": True,
+             "style": {**base, "position": 72.0, "max_chars": 12, "max_lines": 4}}
+    layers.append(L)
+    S.ly_open = lid
+    S.pop("preview", None)
+    save()
+
+
+def _del_layer(sel: str, lid: str):
+    clip = _clip_of(sel)
+    clip["layers"] = [L for L in clip.get("layers") or [] if L["id"] != lid]
+    clip["line_layers"] = {k: v for k, v in (clip.get("line_layers") or {}).items() if v != lid}   # 그 줄은 기본 자막으로
+    for k in [k for k in S if isinstance(k, str) and k.startswith(f"ly_{lid}_")]:
+        del S[k]
+    S.pop("preview", None)
+    save()
+
+
+def _move_line_layer(old_s: float, new_s: float):
+    """자막 시작 시간을 고치면 그 줄의 레이어 지정도 따라간다 (모든 릴스)."""
+    old, new = line_key(old_s), line_key(new_s)
+    if old == new:
+        return
+    for c in pj.highlights + [pj.custom_clip]:
+        m = c.get("line_layers") or {}
+        if old in m:
+            m[new] = m.pop(old)
+
+
+def layer_frame(o: ExportOptions, lid: str, sample: str, t: float) -> Path | None:
+    """레이어 미리보기 한 장 (고정 문구 포함 최종 화면 구성)."""
+    o = replace(o, width=540, height=960)
+    key = hashlib.md5(json.dumps([pj.source_video, t, sample, lid, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
+                                  o.layers, o.main_effect], ensure_ascii=False).encode()).hexdigest()[:12]
+    png = pj.cache_dir / "style_preview" / f"ly_{key}.png"
+    if not png.exists():
+        try:
+            render_style_frame(Path(pj.source_video), t, sample, png, o, layer_id=lid)
+        except FFmpegError as e:
+            show_ffmpeg_error(e)
+            return None
+    return png
+
+
+def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sample: str, t: float):
+    """레이어 하나의 설정. 위젯 값은 레이어(clip["layers"])에서 채우고, 바뀌면 저장."""
+    lid, text_kind = L["id"], L.get("kind") == "text"
+    k = lambda f: f"ly_{lid}_{f}"                       # noqa: E731
+    stl = SubtitleStyle.from_dict(L.get("style")).to_dict()
+    defaults = {"name": L.get("name", ""), "enabled": L.get("enabled", True), "effect": L.get("effect", "none"),
+                "text": L.get("text", ""), "highlight": L.get("highlight", "#FFE400"),
+                "whole": L.get("start") is None and L.get("end") is None,
+                "start": float(L.get("start") or 0.0), "end": float(L.get("end") or 3.0),
+                **{f"st_{f}": (float(v) if isinstance(v, float) else v) for f, v in stl.items()}}
+    for f, v in defaults.items():
+        S.setdefault(k(f), v)
+    if S[k("st_font_name")] not in fmap:
+        fmap = {**fmap, S[k("st_font_name")]: {"label": S[k("st_font_name")], "file": stl.get("font_file")}}
+
+    icon = "📌" if text_kind else "🅰️"
+    with st.expander(f"{icon} {S[k('name')] or '이름 없음'}" + ("" if S[k("enabled")] else " (숨김)"),
+                     expanded=S.get("ly_open") == lid):
+        a, b, c = st.columns([2, 1, 1], vertical_alignment="bottom")
+        a.text_input("레이어 이름", key=k("name"))
+        b.checkbox("보이기", key=k("enabled"))
+        c.button("🗑 삭제", key=k("del"), on_click=_del_layer, args=(sel, lid), width="stretch")
+        left, right = st.columns([2, 1])
+        with left:
+            if text_kind:
+                st.text_area("문구", key=k("text"), height=70,
+                             help="`*단어*` = 강조색, `|` = 줄바꿈. 영상 위에 계속 떠 있습니다.")
+                w1, w2 = st.columns(2)
+                w1.color_picker(r"강조색 (\*단어\*)", key=k("highlight"))
+                w2.checkbox("영상 처음부터 끝까지", key=k("whole"))
+                if not S[k("whole")]:
+                    t1, t2 = st.columns(2)
+                    t1.number_input("시작 (완성 영상 초)", 0.0, None, step=0.1, format="%.1f", key=k("start"))
+                    t2.number_input("끝 (완성 영상 초)", 0.0, None, step=0.1, format="%.1f", key=k("end"),
+                                    help="미리보기·완성 영상에서 보이는 시간(배속 적용 후)입니다.")
+            else:
+                st.caption("아래 **자막 편집**에서 줄마다 이 레이어를 고르면 그 줄이 이 모양으로 나옵니다.")
+            st.selectbox("효과", list(EFFECTS), format_func=EFFECTS.get, key=k("effect"))
+            s1, s2 = st.columns(2)
+            s1.selectbox("폰트", list(fmap), format_func=lambda n: fmap[n]["label"], key=k("st_font_name"))
+            s1.slider("글자 크기 (px)", 30, 260, key=k("st_size"))
+            s1.checkbox("굵게", key=k("st_bold"))
+            q1, q2 = s1.columns(2)
+            q1.color_picker("글자색", key=k("st_color"))
+            q2.color_picker("테두리색", key=k("st_outline_color"), disabled=S[k("st_box")])
+            s1.slider("테두리 두께", 0.0, 20.0, step=0.5, key=k("st_outline"), disabled=S[k("st_box")])
+            s2.checkbox("배경 박스", key=k("st_box"))
+            r1, r2 = s2.columns(2)
+            r1.color_picker("박스 색", key=k("st_box_color"), disabled=not S[k("st_box")])
+            r2.slider("박스 불투명도", 0.0, 1.0, step=0.05, key=k("st_box_opacity"), disabled=not S[k("st_box")])
+            s2.slider("세로 위치 (화면 아래에서 %)", 0.0, 95.0, step=1.0, key=k("st_position"),
+                      help="70~85 = 화면 위쪽, 15~25 = 아래쪽 (릴스 버튼에 안 가리게)")
+            s2.slider("좌우 여백 (%)", 0.0, 25.0, step=1.0, key=k("st_margin_x"))
+            s2.slider("한 줄 최대 글자 수", 4, 30, key=k("st_max_chars"))
+            s2.slider("최대 줄 수", 1, 6 if text_kind else 3, key=k("st_max_lines"))
+        new_style = {f: S[k(f"st_{f}")] for f in stl if f != "font_file"}
+        new_style["font_file"] = fmap.get(new_style["font_name"], {}).get("file") or stl.get("font_file")
+        new = {**L, "name": S[k("name")].strip(), "enabled": S[k("enabled")], "effect": S[k("effect")],
+               "style": SubtitleStyle.from_dict(new_style).to_dict()}
+        if text_kind:
+            whole = S[k("whole")]
+            new.update(text=S[k("text")], highlight=S[k("highlight")],
+                       start=None if whole else float(S[k("start")]), end=None if whole else float(S[k("end")]))
+        if new != L:
+            L.clear()
+            L.update(new)
+            S.pop("preview", None)
+            save()
+        with right:
+            png = layer_frame(replace(o, layers=clip.get("layers") or []), lid, sample, t)
+            if png and png.exists():
+                st.image(str(png), caption="이 레이어 미리보기 (고정 문구 포함 한 장면)", width=220)
+
+
+def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: float, in_seg):
+    """자막 레이어 목록·추가. o: 지금 영상 옵션(기본 자막 스타일 포함)."""
+    st.subheader("자막 레이어")
+    st.caption("기본 자막 말고도 **모양이 다른 자막 레이어**를 만들어 자막 줄마다 고르거나(아래 자막 편집), "
+               "**영상 내내 떠 있는 문구**(예: 썸네일 제목을 화면 위쪽에)를 넣을 수 있습니다. "
+               "레이어마다 폰트·크기·색·위치·효과를 따로 정합니다. 이 릴스에만 적용됩니다.")
+    me_key = f"ly_main_effect_{sel}"
+    S.setdefault(me_key, clip.get("main_effect", "none"))
+    m1, m2, m3, m4 = st.columns(4, vertical_alignment="bottom")
+    me = m1.selectbox("기본 자막 효과", list(EFFECTS), format_func=EFFECTS.get, key=me_key,
+                      help="기본 자막의 모양은 위 '자막 스타일'에서 정합니다.")
+    if me != clip.get("main_effect", "none"):
+        clip["main_effect"] = me
+        S.pop("preview", None)
+        save()
+    m2.button("➕ 자막 스타일 레이어", on_click=_add_layer, args=(sel, "subs"), width="stretch",
+              help="강조용 큰 글씨 등. 자막 편집에서 줄마다 고릅니다.")
+    m3.button("➕ 고정 문구", on_click=_add_layer, args=(sel, "text"), width="stretch",
+              help="정한 시간(기본: 영상 내내) 동안 화면에 떠 있는 문구")
+    has_title = bool(((clip.get("thumbnail") or {}).get("text") or "").strip())
+    m4.button("📌 썸네일 제목을 위에 고정", on_click=_add_layer, args=(sel, "thumb"), width="stretch",
+              disabled=not has_title, help="아래 '썸네일'의 제목 문구·강조색·폰트로 영상 내내 화면 위쪽에 띄웁니다"
+              if has_title else "아래 '썸네일'에서 제목 문구를 먼저 쓰세요")
+    layers = clip.get("layers") or []
+    if not layers:
+        return
+    with st.spinner("설치된 폰트를 읽는 중…"):
+        fonts = cached_fonts(True)
+    fmap = {f["name"]: f for f in fonts} | S.get("custom_fonts", {})
+    sample = in_seg[0][2] if in_seg else "자막 미리보기 문구입니다"
+    t = (in_seg[0][0] + in_seg[0][1]) / 2 if in_seg else seg_s + 0.5
+    for L in list(layers):
+        layer_editor(sel, clip, L, o, fmap, sample, t)
+
+
 def page_edit():
     st.header("② 편집 · 내보내기")
     hls = pj.highlights
@@ -1797,8 +2004,11 @@ def page_edit():
     subs_t = active_subs()
     in_seg = [x for x in subs_t if x[1] > seg_s and x[0] < seg_e]
     style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
-    opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
-                         hdr_tonemap=hdr_mode, speed=plan.speed)
+    base_opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
+                              hdr_tonemap=hdr_mode, speed=plan.speed, main_effect=clip.get("main_effect", "none"))
+    layers_panel(sel, clip, base_opts, seg_s, seg_e, in_seg)
+    opts = replace(base_opts, layers=clip.get("layers") or [], main_effect=clip.get("main_effect", "none"),
+                   line_layers=clip.get("line_layers") or {})
     subtitle_editor(sel, seg_s, seg_e, plan, opts)
     tempo_panel(clip, sel, seg_s, seg_e)                # 자막을 다 고친 뒤 마지막에 템포(마 제거)
     subs_t = active_subs()
@@ -1814,7 +2024,8 @@ def page_edit():
     # 미리보기
     st.subheader("미리보기")
     key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode,
-                          clip.get("inserts"), clip.get("overlays"), clip.get("ending")], ensure_ascii=False)
+                          clip.get("inserts"), clip.get("overlays"), clip.get("ending"),
+                          clip.get("layers"), clip.get("line_layers"), clip.get("main_effect")], ensure_ascii=False)
     pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
     prev_path = pj.cache_dir / "preview" / f"{pkey}.mp4"
     if st.button("미리보기 만들기 (저해상도)"):
