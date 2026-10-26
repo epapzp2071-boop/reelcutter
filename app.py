@@ -592,6 +592,8 @@ with st.sidebar:
     if projects:
         with st.expander(f"📂 작업 목록에서 열기 ({len(projects)}개)", expanded=not project()):
             names = {x["name"]: x for x in projects}
+            if S.get("proj_pick") is not None and S.proj_pick not in names:   # 보이는 글자('원본 없음')가 바뀌면 옛 글자가 남음
+                S.proj_pick = next((n for n in names if S.proj_pick in (n, n + "  (원본 없음)")), list(names)[0])
             pick = st.selectbox("작업", list(names), key="proj_pick", label_visibility="collapsed",
                                 format_func=lambda n: n + ("" if names[n]["found"] else "  (원본 없음)"))
             st.button("이 작업 열기", width="stretch", on_click=open_project, args=(names[pick],),
@@ -1074,7 +1076,7 @@ def _sub_apply(sel, seg_s, seg_e, op, target, *args):
     allsubs = active_subs()
     pick = f"sub_pick_{sel}"
     idx = _seg_index(allsubs, seg_s, seg_e)
-    now = allsubs[idx[S.get(pick, 0)]] if idx and S.get(pick, 0) < len(idx) else None   # 지금 고른 자막
+    now = allsubs[idx[_pick_index(pick, len(idx))]] if idx else None   # 지금 고른 자막
     i = next((k for k, x in enumerate(allsubs) if tuple(x) == tuple(target)), None) if target else None
     if op == "add_first":
         new_all, focus = sub_edit.insert_after(allsubs, None, at=args[0])
@@ -1107,9 +1109,18 @@ def _sub_apply(sel, seg_s, seg_e, op, target, *args):
             S.sub_focus_text = True                     # 새 자막은 문구 칸을 바로 고치게 안내
 
 
+def _pick_index(pick: str, n: int) -> int:
+    """고른 자막 번호 (0 ~ n-1). Streamlit radio는 선택을 '보이는 글자'로 기억해서, 그 자막의 시간·문구가 바뀌면
+    (자막 편집·템포·배속) 번호 대신 옛 글자(str)가 남는다 → 마지막으로 고른 번호를 쓴다."""
+    v = S.get(pick, 0)
+    if not isinstance(v, int):
+        v = S.get(f"{pick}_last", 0)
+    return max(0, min(n - 1, v))
+
+
 def _sub_nav(sel, n, delta):
     k = f"sub_pick_{sel}"
-    S[k] = max(0, min(n - 1, S.get(k, 0) + delta))
+    S[k] = max(0, min(n - 1, _pick_index(k, n) + delta))
     if S.get("sub_autoplay", True):
         S.sub_play_req = S.get("sub_play_req", 0) + 1
 
@@ -1153,8 +1164,8 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
         st.button("➕ 구간 맨 앞에 자막 추가", on_click=_sub_apply, args=(sel, seg_s, seg_e, "add_first", None, seg_s))
     else:
         pick = f"sub_pick_{sel}"
-        if S.get(pick, 0) >= len(seg):
-            S[pick] = len(seg) - 1
+        if S.get(pick, 0) != _pick_index(pick, len(seg)):
+            S[pick] = _pick_index(pick, len(seg))
         left, right, look = st.columns([2, 3, 1.5])
         with left:
             st.caption("자막을 누르면 오른쪽에서 듣고 고칠 수 있습니다. 시간은 **릴스 기준**.")
@@ -1162,7 +1173,8 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
                 st.radio("자막", list(range(len(seg))), key=pick, label_visibility="collapsed", on_change=_sub_picked,
                          format_func=lambda j: f"{plan.view_of_orig(seg[j][0]):5.1f}초 · "
                                                + (seg[j][2].replace(" || ", " ⏎⏎ ").replace(" | ", " ⏎ ")[:40]))
-        j = S[pick]
+        j = _pick_index(pick, len(seg))
+        S[f"{pick}_last"] = j
         i = idx[j]
         s, e, text = seg[j]
         with right:
