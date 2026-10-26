@@ -95,3 +95,10 @@ def test_draft_with_layers(media, tmp_path):
     mats = {m["id"]: m for m in c["materials"]["texts"]}
     content = json.loads(mats[seg["material_id"]]["content"])["text"]
     assert content == "남자가 연애하면\n살찌는 이유"
+
+
+def test_text_params_transform():
+    p = text_params(SubtitleStyle(scale_x=150, angle=15, italic=True, align="right", opacity=0.5), 1080, 1920)
+    cs, ts = p["clip_settings"], p["style"]
+    assert (cs.rotation, cs.scale_x, cs.scale_y) == (15, 1.5, 1.0)
+    assert ts.italic and ts.align == 2 and ts.alpha == 0.5

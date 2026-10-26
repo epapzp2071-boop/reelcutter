@@ -73,3 +73,21 @@ def test_render_style_frame_with_font_file(tmp_path):
     st = SubtitleStyle(font_name="Malgun Gothic", font_file=r"C:\Windows\Fonts\malgun.ttf", box=True)
     out = render_style_frame(src, 1.0, "스타일|미리보기", tmp_path / "결과" / "f.png", ExportOptions(style=st))
     assert out.exists() and out.stat().st_size > 1000
+
+
+def test_transform_fields_in_ass():
+    st = SubtitleStyle(scale_x=130, scale_y=80, spacing=6, angle=10, italic=True, underline=True, align="left",
+                       opacity=0.5)
+    line = next(x for x in build_ass([], st, 1080, 1920).splitlines() if x.startswith("Style:"))
+    f = line.split(",")
+    assert f[8:16] == ["-1", "-1", "0", "130", "80", "6.0", "-10", "1"]        # 기울임·밑줄·늘이기·자간·회전(시계 +)
+    assert f[18] == "1"                                                        # 왼쪽 아래 정렬
+    assert f[3].startswith("&H80")                                             # 글자 반투명
+    plain = next(x for x in build_ass([], SubtitleStyle(), 1080, 1920).splitlines() if x.startswith("Style:"))
+    assert ",100,100,0.0,0,1," in plain                                        # 기본값은 변형 없음
+
+
+def test_effect_returns_to_stretched_size():
+    from core.style import effect_tag
+    assert effect_tag("pop", SubtitleStyle(scale_x=150)) == r"{\fscx105\fscy70\t(0,160,\fscx150\fscy100)}"
+    assert effect_tag("zoom").startswith(r"{\fscx140\fscy140\t(0,220,\fscx100\fscy100)")

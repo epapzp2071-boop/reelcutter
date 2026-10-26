@@ -23,7 +23,7 @@ from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project, list_projects
 from core.project import (delete_style_preset, load_default_style, load_style_presets, same_file,
                           save_default_style, save_style_preset)
-from core.style import EFFECTS, SubtitleStyle, list_fonts, read_font_faces
+from core.style import ALIGNS, EFFECTS, SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
@@ -973,6 +973,32 @@ def pick_font_file():
     S.style_msg = ("ok", f"폰트 파일을 불러왔습니다: {faces[0]['label']}")
 
 
+TRANSFORM_DEFAULTS = {"scale_x": 100.0, "scale_y": 100.0, "spacing": 0.0, "angle": 0.0, "italic": False,
+                      "underline": False, "align": "center", "opacity": 1.0}
+
+
+def _reset_transform(key):
+    for f, v in TRANSFORM_DEFAULTS.items():
+        S[key(f)] = v
+
+
+def transform_controls(container, key):
+    """편집 프로그램식 글자 변형 (늘이기·회전·자간·기울임·밑줄·정렬·투명도). key(필드) → 위젯 키."""
+    changed = sum(S.get(key(f), v) != v for f, v in TRANSFORM_DEFAULTS.items())
+    with container.popover("✨ 글자 변형" + (f" ({changed}개 바뀜)" if changed else " (늘이기·회전·자간…)")):
+        c1, c2 = st.columns(2)
+        c1.slider("가로 늘이기 (%)", 50.0, 200.0, step=1.0, key=key("scale_x"), help="100 = 원래 폭. 크면 납작하고 넓게")
+        c2.slider("세로 늘이기 (%)", 50.0, 200.0, step=1.0, key=key("scale_y"), help="100 = 원래 높이. 크면 길쭉하게")
+        c1.slider("회전 (도)", -180.0, 180.0, step=1.0, key=key("angle"), help="+ = 시계 방향. 자막 아래 가운데를 축으로 돕니다")
+        c2.slider("자간 (px)", -10.0, 40.0, step=0.5, key=key("spacing"), help="글자 사이 간격")
+        c1.radio("가로 정렬", list(ALIGNS), format_func=ALIGNS.get, key=key("align"), horizontal=True,
+                 help="왼쪽·오른쪽은 '좌우 여백'만큼 떨어진 자리에 붙습니다")
+        c2.slider("글자 불투명도", 0.1, 1.0, step=0.05, key=key("opacity"))
+        c1.checkbox("기울임", key=key("italic"))
+        c2.checkbox("밑줄", key=key("underline"))
+        st.button("변형 되돌리기", key=key("reset"), on_click=_reset_transform, args=(key,), disabled=not changed)
+
+
 def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
     """자막 스타일 설정 + 한 장면 미리보기. 바뀔 때마다 project.json에 저장."""
     # 다른 단계(페이지)에 다녀오면 Streamlit이 그려지지 않은 위젯 값(sty_*)을 지운다 → 저장된 스타일로 다시 채운다
@@ -1008,6 +1034,7 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         b.slider("좌우 여백 (%)", 0.0, 25.0, step=1.0, key="sty_margin_x")
         b.slider("한 줄 최대 글자 수", 6, 30, key="sty_max_chars")
         b.slider("최대 줄 수", 1, 3, key="sty_max_lines")
+        transform_controls(b, lambda f: f"sty_{f}")
         e1, e2, e3 = st.columns(3)
         e1.button("기본값으로 저장", width="stretch", help="새 프로젝트에도 이 스타일을 씁니다",
                   on_click=lambda: (save_default_style(current_style().to_dict()),
@@ -1888,6 +1915,7 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
             s2.slider("좌우 여백 (%)", 0.0, 25.0, step=1.0, key=k("st_margin_x"))
             s2.slider("한 줄 최대 글자 수", 4, 30, key=k("st_max_chars"))
             s2.slider("최대 줄 수", 1, 6 if text_kind else 3, key=k("st_max_lines"))
+            transform_controls(s2, lambda f: k(f"st_{f}"))
         new_style = {f: S[k(f"st_{f}")] for f in stl if f != "font_file"}
         new_style["font_file"] = fmap.get(new_style["font_name"], {}).get("file") or stl.get("font_file")
         new = {**L, "name": S[k("name")].strip(), "enabled": S[k("enabled")], "effect": S[k("effect")],

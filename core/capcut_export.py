@@ -67,8 +67,12 @@ def text_params(style, W: int, H: int, lines: int = 1) -> dict:
     size = round(style.size / 12, 1)                   # 캡컷 글자 크기 단위 근사 (72px → 6.0)
     center = style.position / 100 * H + lines * px * 1.25 / 2   # 자막 아랫면 위치 + 글자 높이 절반
     params = dict(
-        style=cc.TextStyle(size=size, bold=style.bold, color=_rgb(style.color), align=1),
-        clip_settings=cc.ClipSettings(transform_y=round(-1 + 2 * center / H, 4)),
+        style=cc.TextStyle(size=size, bold=style.bold, italic=style.italic, underline=style.underline,
+                           color=_rgb(style.color), alpha=style.opacity,
+                           align={"left": 0, "right": 2}.get(style.align, 1),
+                           letter_spacing=round(style.spacing / 2)),         # 자간 단위 근사
+        clip_settings=cc.ClipSettings(transform_y=round(-1 + 2 * center / H, 4), rotation=style.angle,
+                                      scale_x=style.scale_x / 100, scale_y=style.scale_y / 100),
     )
     if style.box:
         params["background"] = cc.TextBackground(color=style.box_color, alpha=style.box_opacity)

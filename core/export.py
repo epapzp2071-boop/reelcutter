@@ -390,8 +390,10 @@ def audio_clip(src: Path, start: float, end: float, cache_dir: Path, pad: float 
 def render_style_frame(src: Path, t: float, text: str, out_png: Path, o: ExportOptions | None = None,
                        ffmpeg: str | None = None, layer_id: str = "main", with_texts: bool = True) -> Path:
     """스타일 확인용: 원본 t초 장면 한 장에 text(layer_id 레이어 스타일, 줄나눔 적용)를 입혀 PNG로.
-    with_texts면 고정 문구 레이어도 함께 (최종 화면 구성 확인). 영상 인코딩 없이 빠르다."""
-    o = replace(o or ExportOptions(), burn_subs=True)
+    with_texts면 고정 문구 레이어도 함께 (최종 화면 구성 확인). 영상 인코딩 없이 빠르다.
+    효과(나타나기 등)는 빼고 다 나타난 뒤 모습을 그린다 (그림 한 장은 효과의 첫 순간이 되므로)."""
+    o = o or ExportOptions()
+    o = replace(o, burn_subs=True, main_effect="none", layers=[{**L, "effect": "none"} for L in o.layers or []])
     src, out_png = Path(src), Path(out_png)
     info = ffmpeg_utils.media_info(src)
     t = max(0.0, min(t, max(0.0, (info["duration"] or t) - 0.1)))

@@ -25,6 +25,15 @@ class SubtitleStyle:
     margin_x: float = 6.0              # 좌우 여백 (% of 너비)
     max_chars: int = 16                # 한 줄 최대 글자 수
     max_lines: int = 2
+    # 편집 프로그램식 글자 변형 (기본값 = 변형 없음)
+    scale_x: float = 100.0             # 가로 늘이기 (%)
+    scale_y: float = 100.0             # 세로 늘이기 (%)
+    spacing: float = 0.0               # 자간 (px, 세로 1920 기준)
+    angle: float = 0.0                 # 회전 (도, 시계 방향 +)
+    italic: bool = False
+    underline: bool = False
+    align: str = "center"              # 가로 정렬: left | center | right
+    opacity: float = 1.0               # 글자(테두리 포함) 불투명도
 
     def to_dict(self):
         return asdict(self)
@@ -63,15 +72,23 @@ def play_res(aspect: str, src_w: int | None, src_h: int | None):
     return round(REF_H * src_w / src_h), REF_H
 
 
-EFFECTS = {"none": "없음", "fade": "서서히 나타나기", "pop": "톡 튀어나오기"}
+EFFECTS = {"none": "없음", "fade": "서서히 나타나기", "pop": "톡 튀어나오기", "zoom": "크게 들어오기",
+           "blur": "흐릿하게 나타나기"}
+ALIGNS = {"left": "왼쪽", "center": "가운데", "right": "오른쪽"}
 
 
-def effect_tag(effect: str | None) -> str:
-    """자막 한 줄에 붙이는 ASS 효과 태그."""
+def effect_tag(effect: str | None, st: SubtitleStyle | None = None) -> str:
+    """자막 한 줄에 붙이는 ASS 효과 태그. 크기 변화는 스타일의 가로·세로 늘이기 값으로 돌아온다."""
+    sx, sy = (st.scale_x, st.scale_y) if st else (100.0, 100.0)
+    end = f"\\fscx{sx:g}\\fscy{sy:g}"
     if effect == "fade":
         return r"{\fad(250,200)}"
     if effect == "pop":
-        return r"{\fscx70\fscy70\t(0,160,\fscx100\fscy100)}"
+        return "{" + f"\\fscx{sx * 0.7:g}\\fscy{sy * 0.7:g}\\t(0,160,{end})" + "}"
+    if effect == "zoom":
+        return "{" + f"\\fscx{sx * 1.4:g}\\fscy{sy * 1.4:g}\\t(0,220,{end})\\fad(150,0)" + "}"
+    if effect == "blur":
+        return r"{\blur10\fad(120,150)\t(0,300,\blur0)}"
     return ""
 
 
@@ -80,14 +97,18 @@ def _style_line(name: str, st: SubtitleStyle, play_w: int, play_h: int) -> str:
     if st.box:
         # BorderStyle 3: 테두리 대신 불투명 박스. 박스 색은 OutlineColour, 여백은 Outline 값
         border, outline, shadow = 3, max(4.0, st.size * 0.18) * k, 0
-        outline_c = back_c = ass_color(st.box_color, st.box_opacity)
+        outline_c = back_c = ass_color(st.box_color, st.box_opacity * st.opacity)
     else:
         border, outline, shadow = 1, st.outline * k, st.shadow * k
-        outline_c, back_c = ass_color(st.outline_color), ass_color("#000000", 0.5)
+        outline_c, back_c = ass_color(st.outline_color, st.opacity), ass_color("#000000", 0.5 * st.opacity)
     margin_lr = round(play_w * st.margin_x / 100)
     margin_v = round(play_h * st.position / 100)
-    return (f"Style: {name},{st.font_name},{st.size * k:.1f},{ass_color(st.color)},{ass_color(st.color)},"
-            f"{outline_c},{back_c},{-1 if st.bold else 0},0,0,0,100,100,0,0,{border},{outline:.1f},{shadow:.1f},2,"
+    align = {"left": 1, "right": 3}.get(st.align, 2)   # 아래 기준 왼쪽·가운데·오른쪽
+    text_c = ass_color(st.color, st.opacity)
+    return (f"Style: {name},{st.font_name},{st.size * k:.1f},{text_c},{text_c},"
+            f"{outline_c},{back_c},{-1 if st.bold else 0},{-1 if st.italic else 0},{-1 if st.underline else 0},0,"
+            f"{st.scale_x:g},{st.scale_y:g},{st.spacing * k:.1f},{(-st.angle or 0.0):g},"   # ASS 회전은 시계 반대 방향 +
+            f"{border},{outline:.1f},{shadow:.1f},{align},"
             f"{margin_lr},{margin_lr},{margin_v},1")
 
 
@@ -123,7 +144,7 @@ def build_ass_layers(events, layers: list[dict], play_w: int = 1080, play_h: int
         L = by_id.get(lid) or by_id["main"]
         text = t if L.get("raw") else ass_text(t)
         body.append(f"Dialogue: {L.get('z', 0)},{ass_time(s)},{ass_time(e)},{names[L['id']]},,0,0,0,,"
-                    f"{effect_tag(L.get('effect'))}{text}")
+                    f"{effect_tag(L.get('effect'), L['style'])}{text}")
     return "\n".join(head + body) + "\n"
 
 
