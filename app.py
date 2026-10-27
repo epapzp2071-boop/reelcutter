@@ -21,7 +21,8 @@ from core.export import ExportOptions, audio_clip, export_clip, preview_options,
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project, list_projects
-from core.project import (delete_style_preset, load_default_style, load_style_presets, same_file,
+from core.project import (delete_layer_preset, delete_style_preset, load_default_style, load_layer_presets,
+                          load_style_presets, same_file, save_layer_preset,
                           save_default_style, save_style_preset)
 from core.style import ALIGNS, EFFECTS, SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
@@ -1824,6 +1825,43 @@ def _add_layer(sel: str, kind: str):
     save()
 
 
+def _save_layer_as_preset(sel: str, lid: str):
+    L = next((x for x in _clip_of(sel).get("layers") or [] if x["id"] == lid), None)
+    name = S.get(f"ly_{lid}_preset_name", "").strip()
+    if L is None:
+        return
+    try:
+        save_layer_preset(name, L)
+    except (ValueError, OSError) as e:
+        S.ly_msg = ("error", str(e))
+        return
+    S.ly_msg = ("ok", f"'{name}' 레이어를 저장했습니다. 다른 릴스에서 '💾 저장한 레이어'로 불러오세요.")
+
+
+def _add_layer_from_preset(sel: str):
+    name = S.get(f"ly_preset_pick_{sel}")
+    p = load_layer_presets().get(name)
+    if not p:
+        return
+    L = json.loads(json.dumps(p))                       # 저장본과 따로 고칠 수 있게 복사
+    L["id"] = uuid.uuid4().hex[:6]
+    L["style"] = dict(L.get("style") or {})
+    fix_style_font(L["style"])                          # 다른 PC에서 저장한 폰트 파일 → 이 PC의 같은 폰트
+    clip = _clip_of(sel)
+    clip.setdefault("layers", []).append(L)
+    S.ly_open = L["id"]
+    S.pop("preview", None)
+    save()
+    S.ly_msg = ("ok", f"'{name}' 레이어를 넣었습니다.")
+
+
+def _del_layer_preset(sel: str):
+    name = S.get(f"ly_preset_pick_{sel}")
+    delete_layer_preset(name)
+    S.pop(f"ly_preset_pick_{sel}", None)
+    S.ly_msg = ("ok", f"저장 목록에서 '{name}'을 지웠습니다.")
+
+
 def _del_layer(sel: str, lid: str):
     clip = _clip_of(sel)
     clip["layers"] = [L for L in clip.get("layers") or [] if L["id"] != lid]
@@ -1916,6 +1954,12 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
             s2.slider("한 줄 최대 글자 수", 4, 30, key=k("st_max_chars"))
             s2.slider("최대 줄 수", 1, 6 if text_kind else 3, key=k("st_max_lines"))
             transform_controls(s2, lambda f: k(f"st_{f}"))
+            S.setdefault(k("preset_name"), L.get("name", ""))
+            p1, p2 = st.columns([3, 2], vertical_alignment="bottom")
+            p1.text_input("저장 이름", key=k("preset_name"),
+                          help="같은 이름이 있으면 덮어씁니다. 다른 릴스에서 '💾 저장한 레이어'로 그대로 불러옵니다")
+            p2.button("💾 이 레이어 저장", key=k("save"), on_click=_save_layer_as_preset, args=(sel, lid),
+                      width="stretch")
         new_style = {f: S[k(f"st_{f}")] for f in stl if f != "font_file"}
         new_style["font_file"] = fmap.get(new_style["font_name"], {}).get("file") or stl.get("font_file")
         new = {**L, "name": S[k("name")].strip(), "enabled": S[k("enabled")], "effect": S[k("effect")],
@@ -1958,6 +2002,19 @@ def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: fl
     m4.button("📌 썸네일 제목을 위에 고정", on_click=_add_layer, args=(sel, "thumb"), width="stretch",
               disabled=not has_title, help="아래 '썸네일'의 제목 문구·강조색·폰트로 영상 내내 화면 위쪽에 띄웁니다"
               if has_title else "아래 '썸네일'에서 제목 문구를 먼저 쓰세요")
+    presets = load_layer_presets()
+    if presets:                                         # 전에 저장한 레이어(고정 문구 등)를 그대로 다시 쓰기
+        icon = lambda n: ("📌 " if presets[n].get("kind") == "text" else "🅰️ ") + n   # noqa: E731
+        r1, r2, r3 = st.columns([3, 1, 1], vertical_alignment="bottom")
+        r1.selectbox(f"💾 저장한 레이어 ({len(presets)}개)", list(presets), format_func=icon,
+                     key=f"ly_preset_pick_{sel}",
+                     help="다른 릴스·다른 PC(클라우드)에서 저장한 레이어도 여기 나옵니다")
+        r2.button("➕ 이 레이어 추가", on_click=_add_layer_from_preset, args=(sel,), width="stretch")
+        r3.button("🗑 저장 삭제", on_click=_del_layer_preset, args=(sel,), width="stretch",
+                  help="저장 목록에서만 지웁니다. 이미 넣은 레이어는 그대로 있습니다")
+    if S.get("ly_msg"):
+        kind, msg = S.pop("ly_msg")
+        (st.success if kind == "ok" else st.error)(msg)
     layers = clip.get("layers") or []
     if not layers:
         return

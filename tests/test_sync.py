@@ -204,3 +204,11 @@ def test_style_presets_copied_to_cloud(env):
     (dst / "subtitle_styles.json").write_text(json.dumps({"B": {"size": 9}}), encoding="utf-8")
     sync.copy_workspace(env["local"], dst, with_media=False)
     assert json.loads((dst / "subtitle_styles.json").read_text(encoding="utf-8")) == {"A": {"size": 1}, "B": {"size": 9}}
+
+
+def test_layer_presets_copied_to_cloud(env):
+    dst = sync.sync_workspace(env["cloud"])
+    (env["local"] / "layer_presets.json").write_text(json.dumps({"문구": {"kind": "text", "text": "가"}}),
+                                                     encoding="utf-8")
+    sync.copy_workspace(env["local"], dst, with_media=False)
+    assert json.loads((dst / "layer_presets.json").read_text(encoding="utf-8")) == {"문구": {"kind": "text", "text": "가"}}

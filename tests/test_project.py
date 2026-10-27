@@ -133,3 +133,19 @@ def test_style_presets(tmp_path, monkeypatch):
     assert list(load_style_presets()) == ["메이플"]
     with pytest.raises(ValueError):
         save_style_preset("  ", {})
+
+
+def test_layer_presets(tmp_path, monkeypatch):
+    from core import paths
+    from core.project import delete_layer_preset, load_layer_presets, save_layer_preset
+    monkeypatch.setenv(paths.WORKSPACE_KEY, str(tmp_path / "ws"))
+    L = {"id": "abc123", "kind": "text", "name": "제목", "text": "*꿀팁* 하나", "start": None, "end": None,
+         "style": {"size": 98, "position": 72.0}}
+    save_layer_preset("인트로 문구", L)
+    p = load_layer_presets()
+    assert list(p) == ["인트로 문구"] and "id" not in p["인트로 문구"]               # id는 불러올 때 새로
+    assert p["인트로 문구"]["text"] == "*꿀팁* 하나" and p["인트로 문구"]["style"]["size"] == 98
+    delete_layer_preset("인트로 문구")
+    assert load_layer_presets() == {}
+    with pytest.raises(ValueError):
+        save_layer_preset(" ", L)

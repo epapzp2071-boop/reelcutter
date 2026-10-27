@@ -302,33 +302,58 @@ def save_default_style(style: dict):
     f.write_text(json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def style_presets_file() -> Path:
-    return workspace() / "subtitle_styles.json"    # 이름 붙여 저장한 자막 스타일 {이름: 스타일}
+STYLE_PRESETS = "subtitle_styles.json"      # 이름 붙여 저장한 자막 스타일 {이름: 스타일}
+LAYER_PRESETS = "layer_presets.json"        # 이름 붙여 저장한 자막 레이어(고정 문구 등) {이름: 레이어}
 
 
-def load_style_presets() -> dict[str, dict]:
+def _load_presets(file: str) -> dict[str, dict]:
     try:
-        data = json.loads(style_presets_file().read_text(encoding="utf-8"))
+        data = json.loads((workspace() / file).read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def _save_style_presets(presets: dict):
-    f = style_presets_file()
+def _write_presets(file: str, presets: dict):
+    f = workspace() / file
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(presets, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def save_style_preset(name: str, style: dict):
+def _save_preset(file: str, name: str, value: dict, what: str):
     """같은 이름이 있으면 덮어쓴다."""
     name = name.strip()
     if not name:
-        raise ValueError("스타일 이름을 입력하세요.")
-    _save_style_presets({**load_style_presets(), name: style})
+        raise ValueError(f"{what} 이름을 입력하세요.")
+    _write_presets(file, {**_load_presets(file), name: value})
+
+
+def _delete_preset(file: str, name: str):
+    presets = _load_presets(file)
+    if presets.pop(name, None) is not None:
+        _write_presets(file, presets)
+
+
+def load_style_presets() -> dict[str, dict]:
+    return _load_presets(STYLE_PRESETS)
+
+
+def save_style_preset(name: str, style: dict):
+    _save_preset(STYLE_PRESETS, name, style, "스타일")
 
 
 def delete_style_preset(name: str):
-    presets = load_style_presets()
-    if presets.pop(name, None) is not None:
-        _save_style_presets(presets)
+    _delete_preset(STYLE_PRESETS, name)
+
+
+def load_layer_presets() -> dict[str, dict]:
+    return _load_presets(LAYER_PRESETS)
+
+
+def save_layer_preset(name: str, layer: dict):
+    """레이어 설정(문구·시간·강조색·효과·스타일)을 저장. id는 빼고 저장하고 불러올 때 새로 붙인다."""
+    _save_preset(LAYER_PRESETS, name, {k: v for k, v in layer.items() if k != "id"}, "레이어")
+
+
+def delete_layer_preset(name: str):
+    _delete_preset(LAYER_PRESETS, name)
