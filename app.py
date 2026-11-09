@@ -12,6 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pandas  # noqa: F401  plotly는 이미 메모리에 있는 pandas를 그대로 빌려 쓴다 → 다른 스레드가 불러오는 중이면
+#                              반쯤 불러온 pandas를 잡아 AttributeError가 난다. 시작할 때 미리 다 불러 둔다.
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
