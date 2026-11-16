@@ -34,6 +34,9 @@ class ExportOptions:
     layers: list = field(default_factory=list)
     line_layers: dict = field(default_factory=dict)   # {line_key(원본 시작): 레이어 id} — 없으면 기본 자막
     main_effect: str = "none"      # 기본 자막 효과 (core.style.EFFECTS)
+    # 화자별 자막 색 (릴스마다 clip["speakers"]): [{"id", "name", "color"}] — 비어 있으면 안 씀
+    speakers: list = field(default_factory=list)
+    line_speakers: dict = field(default_factory=dict)  # {line_key(원본 시작): 화자 id} — 없으면 첫 화자
 
 
 def to_sdr(info: dict, o: ExportOptions) -> str:
@@ -82,9 +85,29 @@ def line_key(start: float) -> str:
     return f"{float(start):.2f}"
 
 
+def speaker_layer(speaker_id: str) -> str:
+    """화자 색 레이어 id (기본 자막 + 그 화자 글자색)."""
+    return f"main~{speaker_id}"
+
+
+def line_layer_id(o: ExportOptions, start: float) -> str:
+    """자막 줄(원본 시작 시간)에 쓸 레이어 id: 고른 자막 레이어 > 화자 색 > 기본 자막."""
+    k = line_key(start)
+    lid = (o.line_layers or {}).get(k)
+    if lid and lid != "main":
+        return lid
+    if o.speakers:
+        sid = (o.line_speakers or {}).get(k) or o.speakers[0]["id"]
+        return speaker_layer(sid)
+    return "main"
+
+
 def layer_list(o: ExportOptions) -> list[dict]:
     """ASS·캡컷에 쓰는 레이어 목록. 맨 앞은 기본 자막(id "main"), 고정 문구는 자막 위(z가 큼)."""
     out = [{"id": "main", "kind": "subs", "style": o.style, "effect": o.main_effect, "raw": False, "z": 0}]
+    for sp in o.speakers or []:                          # 화자별 색: 기본 자막과 같은 모양, 글자색만 다름
+        if sp.get("color") and sp["color"].upper() != o.style.color.upper():
+            out.append({**out[0], "id": speaker_layer(sp["id"]), "style": replace(o.style, color=sp["color"])})
     for i, L in enumerate(o.layers or []):
         if not L.get("enabled", True):
             continue
@@ -104,7 +127,7 @@ def clip_events(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None
     sub_ids = {L["id"] for L in layers if L["kind"] == "subs"}
     groups: dict[str, list] = {}
     for row in subs:
-        lid = (o.line_layers or {}).get(line_key(row[0]), "main")
+        lid = line_layer_id(o, row[0])
         groups.setdefault(lid if lid in sub_ids else "main", []).append(tuple(row[:3]))
     sp = o.speed or 1.0                                  # 배속이면 최종 영상 시간 = 릴스 시간 / 배속
     events = []

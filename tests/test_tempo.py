@@ -50,3 +50,62 @@ def test_positive_threshold_for_noisy_audio():
     assert silence_cuts(c, 0, 10, t) == [(3.08, 3.52)]
     t.threshold_db = 5.0                                                   # 양수: 기준이 말소리보다 큼 → 전부 무음
     assert silence_cuts(c, 0, 10, t) == [(0.0, 10.0)]
+
+
+
+def test_subtract():
+    from core.tempo import subtract
+    assert subtract([(0.0, 10.0)], [(1.0, 2.0), (5.0, 6.0)]) == [(0.0, 1.0), (2.0, 5.0), (6.0, 10.0)]
+    assert subtract([(1.2, 1.5)], [(1.0, 2.0)]) == []
+    assert subtract([(2.0, 2.03)], [(1.0, 1.5)]) == []                 # 너무 짧은 컷은 버린다
+
+
+def _curve(levels, hop):
+    """[(길이 초, dB)] → 음량 곡선."""
+    import numpy as np
+    return np.concatenate([np.full(int(round(d / hop)), db, dtype=float) for d, db in levels])
+
+
+def test_quiet_speaker_not_cut():
+    """무음 기준을 높여도(작게 말하는 사람의 말이 기준 아래) 그 자막 줄의 말소리는 남고, 말 사이 마는 잘린다."""
+    from core.tempo import Tempo, reel_cuts
+    from core.waveform import HOP
+    # 0~2 큰 목소리 | 2~3 마 | 3~5 작은 목소리 | 5~6 마 | 6~8 큰 목소리, 배경 잡음 -60
+    curve = _curve([(2, -10), (1, -60), (2, -35), (1, -60), (2, -10)], HOP)
+    subs = [(0.0, 2.5, "크게"), (2.5, 5.5, "작게"), (5.5, 8.0, "크게2")]
+    t = Tempo(preset="custom", threshold_db=0.0, min_silence=0.3, padding=0.05, sub_gaps=False)
+    off = reel_cuts(curve, subs, 0.0, 8.0, Tempo(**{**t.to_dict(), "protect_subs": False}))
+    assert any(a <= 3.5 and b >= 4.5 for a, b in off)                 # 끄면 작은 목소리까지 잘림
+    on = reel_cuts(curve, subs, 0.0, 8.0, t)
+    assert not any(a < 4.9 and b > 3.1 for a, b in on)                  # 작은 목소리는 남김
+    assert any(a <= 2.2 and b >= 2.8 for a, b in on)                   # 마는 그대로 자름
+    assert any(a <= 5.2 and b >= 5.8 for a, b in on)
+    assert Tempo.from_dict({"preset": "fast"}).protect_subs            # 예전에 저장한 설정도 기본으로 보호
+
+
+def _talk():
+    """0~0.8 '그래요' | 0.8~2.5 마 | 2.5~4.5 말 | 4.5~5 짧은 숨 | 5~7 말 (배경 -60)."""
+    from core.waveform import HOP
+    return _curve([(0.8, -10), (1.7, -60), (2.0, -10), (0.5, -60), (2.0, -10)], HOP)
+
+
+def test_removed_word_cut():
+    """원래 자막 '그래요 여초회사 그거인 거 같다'에서 '그래요'를 지우면 그 말소리(앞 덩어리)를 자른다."""
+    from core.tempo import removed_word_cuts
+    orig = [(0.0, 7.0, "그래요 여초회사 그거인 거 같다 진짜로 그래요")]
+    cut = removed_word_cuts(_talk(), orig, [(0.0, 7.0, "여초회사 그거인 거 같다 진짜로 그래요")], 0.0, 7.0)
+    assert len(cut) == 1 and cut[0][0] == 0.0 and 2.3 < cut[0][1] < 2.5
+    assert removed_word_cuts(_talk(), orig, [(0.0, 7.0, orig[0][2])], 0.0, 7.0) == []            # 안 지웠으면 그대로
+    assert removed_word_cuts(_talk(), orig, [(0.0, 7.0, "완전히 다른 문장")], 0.0, 7.0) == []       # 다시 쓴 줄은 건드리지 않음
+
+
+def test_retime_subs():
+    """줄 시작은 말 시작으로, 나눈 줄의 경계는 말 사이 틈으로."""
+    from core.tempo import retime_subs
+    orig = [(0.0, 7.0, "그래요 여초회사 그거 진짜로 같다")]
+    edited = [(0.0, 3.5, "여초회사 그거"), (3.5, 7.0, "진짜로 같다")]
+    new, n = retime_subs(_talk(), orig, edited, 0.0, 7.0)
+    assert n == 2
+    assert 2.4 <= new[0][0] <= 2.5                       # '그래요'와 마를 건너뛴 말 시작
+    assert 4.9 <= new[1][0] <= 5.0 and new[0][1] == new[1][0]   # 숨 쉰 곳에서 나뉨
+    assert retime_subs(_talk(), orig, new, 0.0, 7.0)[1] == 0     # 다시 눌러도 그대로
