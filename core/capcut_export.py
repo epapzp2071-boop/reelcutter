@@ -166,7 +166,11 @@ def export_capcut(src: Path, seg_s: float, seg_e: float, cuts, subs, draft_name:
                     continue
                 cursor = add_video(mat, infos[path], start, tdur, sstart, sdur, sp, vol)
 
-        if ending and ending.mode == "append":            # 엔딩 화면 (배속 없음)
+        if ending and ending.fast:                        # 원본 장면 빨리감기 엔딩
+            L, k = _us(e1 - e0), max(1.0, float(ending.ff_speed))
+            cursor = add_video(material(str(src)), infos[str(src)], cursor, L, _us(ending.src_in), int(round(L * k)), k,
+                               ending.bg_volume)
+        elif ending and ending.mode == "append":          # 엔딩 화면 (배속 없음)
             L = _us(e1 - e0)
             pic, path, s_in, vol = ending.picture, str(src), _us(plan.seg_e), ending.bg_volume
             if pic == "continue" and plan.seg_e + (e1 - e0) > (info["duration"] or 0) - 0.05:

@@ -109,3 +109,39 @@ def test_retime_subs():
     assert 2.4 <= new[0][0] <= 2.5                       # '그래요'와 마를 건너뛴 말 시작
     assert 4.9 <= new[1][0] <= 5.0 and new[0][1] == new[1][0]   # 숨 쉰 곳에서 나뉨
     assert retime_subs(_talk(), orig, new, 0.0, 7.0)[1] == 0     # 다시 눌러도 그대로
+
+
+def test_middle_word_cut():
+    """줄 가운데에서 지운 늘인 말('이제..')도 그 앞뒤 말 사이 틈에서 자른다."""
+    from core.tempo import removed_word_cuts
+    from core.waveform import HOP
+    # 0~1.5 '그렇기 때문에' | 1.5~1.8 쉼 | 1.8~3.0 '이제..'(길게) | 3.0~3.3 쉼 | 3.3~4.5 '언젠간 터진다'
+    curve = _curve([(1.5, -10), (0.3, -60), (1.2, -12), (0.3, -60), (1.2, -10)], HOP)
+    orig = [(0.0, 4.5, "그렇기 때문에 이제.. 언젠간 터진다")]
+    cut = removed_word_cuts(curve, orig, [(0.0, 4.5, "그렇기 때문에 언젠간 터진다")], 0.0, 4.5)
+    assert len(cut) == 1 and 1.4 < cut[0][0] < 1.6 and 3.2 < cut[0][1] < 3.35
+    # 다른 줄로 나누고 시간을 바꿔도(캡컷 가져오기 등) 글자로 맞춘다
+    cut2 = removed_word_cuts(curve, orig, [(0.0, 1.7, "그렇기 때문에"), (1.7, 4.5, "언젠간 터진다")], 0.0, 4.5)
+    assert cut2 == cut
+
+
+def test_strip_fillers():
+    from core.tempo import is_filler_line, strip_fillers
+    subs = [(0.0, 2.0, "그렇기 때문에 이제.. 언젠간 터진다"), (2.0, 3.0, "음.."), (3.0, 4.0, "이제 걷잡을 수 없지"),
+            (9.0, 10.0, "구간 밖 이제..")]
+    new, n = strip_fillers(subs, 0.0, 5.0)
+    assert n == 2
+    assert [x[2] for x in new] == ["그렇기 때문에 언젠간 터진다", "이제 걷잡을 수 없지", "구간 밖 이제.."]   # 늘이지 않은 '이제'는 남김
+    assert is_filler_line("음..") and is_filler_line("어 음") and not is_filler_line("이제 걷잡을")
+
+
+def test_filler_only_line_cut():
+    """말버릇만 있던 줄을 통째로 지우면 그 소리도 자른다 (보통 줄 전체 삭제는 화면에서만 뺀 것으로 보고 안 자름)."""
+    from core.tempo import deleted_spans
+    orig = [(0.0, 2.0, "앞 말"), (2.0, 3.0, "음.."), (3.0, 4.0, "뒤 말")]
+    _, spans = deleted_spans(orig, [(0.0, 2.0, "앞 말"), (3.0, 4.0, "뒤 말")], 0.0, 4.0)
+    assert [(li, fa, fb) for li, fa, fb, _, _ in spans] == [(1, 0.0, 1.0)]
+    _, spans2 = deleted_spans(orig, [(0.0, 2.0, "앞 말"), (2.0, 3.0, "음..")], 0.0, 4.0)
+    assert spans2 == []                                   # 보통 말 줄 전체 삭제는 안 자름
+    from core.tempo import removed_word_cuts
+    assert removed_word_cuts(_talk(), orig, [(0.0, 2.0, "앞 말"), (3.0, 4.0, "뒤 말")], 0.0, 4.0) == [(2.0, 3.0)]

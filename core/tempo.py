@@ -34,6 +34,7 @@ class Tempo:
     gap_min: float = 0.25              # 이보다 짧은 틈은 남김 (여유를 뺀 뒤 길이)
     gap_pad: float = 0.08              # 자막 앞뒤 여유 (말끝·말머리 보호)
     cut_removed: bool = True           # 자막에서 지운 말(줄 앞·뒤)은 소리도 자르기
+    protect_db: float = 16.0           # 말소리 보호 범위: 그 줄 목소리보다 이만큼 작은 소리까지 말로 봄 (작을수록 많이 자름)
     protect_subs: bool = True          # 자막 줄의 말소리(그 줄 목소리 크기 기준)는 무음 기준에 걸려도 자르지 않기
 
     def to_dict(self):
@@ -165,40 +166,165 @@ def _split_at(chunks, frac: float, tol: float = 0.2):
     return (best[1], best[2]) if best else None
 
 
-def removed_word_cuts(curve, orig_subs, edited_subs, seg_s: float, seg_e: float, pad: float = 0.04):
-    """원래 자막(SRT)에서 줄 앞·뒤의 말을 지웠으면 그 말소리도 자른다 (말소리 덩어리 사이 틈에서).
-    글자 수 비율로 지운 말의 위치를 짐작해 가장 가까운 '말 사이 틈'에서 자르고, 맞는 틈이 없으면 자르지 않는다.
-    줄 전체를 지운 경우는 자르지 않는다 (화면에만 안 보이게 한 것일 수 있음)."""
+DRAWN = ("..", "…", "~")      # 인식기가 말을 길게 늘인 곳에 붙이는 표시 (예: '이제..')
+DRAWN_WEIGHT = 3.0            # 늘인 말은 글자 수보다 길게 걸리므로 시간 비율을 계산할 때 이만큼 무겁게
+
+
+def _chars_with_weight(text: str):
+    """줄 문구 → [(글자, 무게)] (띄어쓰기·문장부호 뺌, 길게 늘인 낱말은 무겁게)."""
     out = []
-    for o in orig_subs:
-        s, e, text = float(o[0]), float(o[1]), o[2]
-        if e <= seg_s or s >= seg_e:
+    for tok in (text or "").split():
+        w = DRAWN_WEIGHT if any(m in tok for m in DRAWN) else 1.0
+        out += [(c, w) for c in _compact(tok)]
+    return out
+
+
+def _gaps(chunks):
+    """말소리 덩어리 사이 틈 [(앞쪽 말 시간 비율, 틈 시작, 틈 끝)]."""
+    total = sum(y - x for x, y in chunks)
+    out, acc = [], 0.0
+    for (x0, y0), (x1, _) in zip(chunks, chunks[1:]):
+        acc += y0 - x0
+        out.append((acc / total if total else 0.0, float(y0), float(x1)))
+    return out
+
+
+def _best_gap(gaps, frac: float, tol: float = 0.2):
+    """비율이 frac에 가깝고 길게 쉰 틈 (말이 끊긴 곳). 멀면 None."""
+    best = None
+    for g in gaps:
+        d = abs(g[0] - frac)
+        score = (g[2] - g[1]) * (1 - d / tol)
+        if d <= tol and (best is None or score > best[0]):
+            best = (score, g)
+    return best[1] if best else None
+
+
+FILLERS = ("어", "음", "으", "아", "에", "엄", "흠")        # 뜻 없이 내는 소리 (말버릇)
+
+
+def _bare(tok: str) -> str:
+    return re.sub(r"[.,!?~…·'\"]", "", tok)
+
+
+def is_drawn(tok: str) -> bool:
+    return any(m in tok for m in DRAWN) and bool(_bare(tok))
+
+
+def is_filler(tok: str, words=FILLERS) -> bool:
+    """말버릇: 길게 늘인 말('이제..', '그..') 또는 뜻 없는 소리('어', '음')."""
+    return is_drawn(tok) or _bare(tok) in words
+
+
+def is_filler_line(text: str) -> bool:
+    toks = (text or "").split()
+    return bool(toks) and all(is_filler(t) for t in toks)
+
+
+def strip_fillers(subs, seg_s: float, seg_e: float, words=FILLERS):
+    """구간 자막에서 말버릇 낱말을 뺀다 (지운 말은 템포에서 소리도 잘림). 반환: (새 전체 자막, 뺀 낱말 수).
+    말버릇만 있던 줄은 줄째 지운다. 줄바꿈 표시(|, ||)는 남긴다."""
+    out, n = [], 0
+    for x in subs:
+        s, e, text = float(x[0]), float(x[1]), x[2]
+        if not (e > seg_s and s < seg_e):
+            out.append(tuple(x))
             continue
-        mine = [x for x in edited_subs if s <= (float(x[0]) + float(x[1])) / 2 <= e]
-        orig, now = _compact(text), _compact(" ".join(x[2] for x in sorted(mine)))
-        if not mine or len(orig) < 3 or not now or orig == now:
+        toks = text.split(" ")
+        keep = [t for t in toks if not (t.strip() and t.strip() not in ("|", "||") and is_filler(t.strip(), words))]
+        n += len(toks) - len(keep)
+        new = re.sub(r"\s+", " ", " ".join(keep)).strip(" |")
+        if new:
+            out.append((s, e, new))
+    return out, n
+
+
+def deleted_spans(orig_subs, edited_subs, seg_s: float, seg_e: float):
+    """원래 자막(SRT)과 고친 자막을 구간 전체로 맞춰 보고, 지운 말을 줄마다 [(줄 번호, 앞 비율, 뒤 비율)]로.
+    줄을 나누거나 시간을 바꿔도(캡컷 가져오기 등) 글자로 맞추므로 상관없다. 줄 전체를 지운 경우는 뺀다."""
+    lines = [o for o in orig_subs if float(o[1]) > seg_s and float(o[0]) < seg_e]
+    chars, owner = [], []
+    for li, o in enumerate(lines):
+        cw = _chars_with_weight(o[2])
+        chars += cw
+        owner += [(li, k) for k in range(len(cw))]
+    now = "".join(_compact(x[2]) for x in sorted(edited_subs, key=lambda x: (x[0], x[1]))
+                  if float(x[1]) > seg_s and float(x[0]) < seg_e)
+    orig = "".join(c for c, _ in chars)
+    if not orig or not now:
+        return lines, []
+    m = SequenceMatcher(None, orig, now, autojunk=False)
+    if m.ratio() < 0.5:
+        return lines, []
+    spans = []
+    for op, i1, i2, j1, j2 in m.get_opcodes():
+        if op == "delete" or (op == "replace" and (j2 - j1) * 3 <= i2 - i1):
+            k = i1
+            while k < i2:                                # 줄 경계에서 나눈다
+                li = owner[k][0]
+                end = k
+                while end < i2 and owner[end][0] == li:
+                    end += 1
+                spans.append((li, owner[k][1], owner[end - 1][1] + 1))
+                k = end
+    out = []
+    for li, a, b in spans:
+        cw = _chars_with_weight(lines[li][2])
+        n = len(cw)
+        if b - a < 2 and not any(cw[q][1] > 1 for q in range(a, b)):   # 한 글자(조사 등)는 무시
             continue
-        m = SequenceMatcher(None, orig, now, autojunk=False)
-        blocks = [b for b in m.get_matching_blocks() if b.size]
-        if not blocks or m.ratio() < 0.5:
+        if a == 0 and b == n and not is_filler_line(lines[li][2]):   # 줄 전체 → 화면에서만 뺀 것일 수 있음
             continue
-        head, tail = blocks[0].a, len(orig) - (blocks[-1].a + blocks[-1].size)
-        if blocks[0].b > 0:                            # 앞에 새 글자를 넣은 경우 → 앞쪽은 건드리지 않음
-            head = 0
-        if blocks[-1].b + blocks[-1].size < len(now):
-            tail = 0
-        if head < 2 and tail < 2:
+        tot = sum(w for _, w in cw)
+        out.append((li, sum(w for _, w in cw[:a]) / tot, sum(w for _, w in cw[:b]) / tot, a == 0, b == n))
+    return lines, out
+
+
+def _speech_between(chunks, a: float, b: float) -> float:
+    return sum(max(0.0, min(y, b) - max(x, a)) for x, y in chunks)
+
+
+def removed_word_cuts(curve, orig_subs, edited_subs, seg_s: float, seg_e: float, pad: float = 0.04):
+    """자막에서 지운 말(줄 앞·가운데·뒤)의 말소리도 자른다.
+    지운 말의 위치·길이를 글자 비율(늘인 말은 무겁게)로 짐작하고, '말 사이 틈'에서 자르는 후보 중
+    잘리는 말소리 길이가 짐작과 가장 비슷한 것을 고른다. 맞는 후보가 없으면 자르지 않는다 (남기는 게 안전)."""
+    lines, spans = deleted_spans(orig_subs, edited_subs, seg_s, seg_e)
+    out = []
+    for li, fa, fb, head, tail in spans:
+        s, e = float(lines[li][0]), float(lines[li][1])
+        if head and tail:                                # 말버릇만 있던 줄을 통째로 지움 → 줄 전체
+            out.append((max(s, seg_s), min(e, seg_e)))
             continue
         chunks = speech_chunks(curve, s, e)
-        if head >= 2:
-            g = _split_at(chunks, head / len(orig))
-            if g:
-                out.append((round(max(s, seg_s), 3), round(g[1] - pad, 3)))
-        if tail >= 2:
-            g = _split_at(chunks, 1 - tail / len(orig))
-            if g:
-                out.append((round(g[0] + pad, 3), round(min(e, seg_e), 3)))
-    return [(a, b) for a, b in out if b - a > 0.05]
+        gaps = _gaps(chunks)
+        total = sum(y - x for x, y in chunks)
+        if not gaps or total <= 0:
+            continue
+        want = (fb - fa) * total                         # 지운 말이 차지할 말소리 시간 (짐작)
+        if head:
+            cands = [(s, g[2] - pad, g[2] - g[1]) for g in gaps]
+        elif tail:
+            cands = [(g[1] + pad, e, g[2] - g[1]) for g in gaps]
+        else:
+            cands = [(ga[1] + pad, gb[2] - pad, min(ga[2] - ga[1], gb[2] - gb[1]))
+                     for i, ga in enumerate(gaps) for gb in gaps[i + 1:]]
+        best = None
+        for a, b, gap in cands:
+            got = _speech_between(chunks, a, b)
+            if got <= 0:
+                continue
+            r = got / want
+            if not (0.35 <= r <= 2.2):                   # 너무 많이/적게 잘리면 다른 말까지 자르는 것
+                continue
+            mid = (_speech_between(chunks, s, a) + got / 2) / total     # 자르는 곳의 위치도 짐작과 가까워야
+            if abs(mid - (fa + fb) / 2) > 0.25:
+                continue
+            cost = abs(np.log(r)) + 2 * abs(mid - (fa + fb) / 2) - 0.3 * min(gap, 0.6)
+            if best is None or cost < best[0]:
+                best = (cost, a, b)
+        if best:
+            out.append((max(best[1], seg_s), min(best[2], seg_e)))
+    return [(round(a, 3), round(b, 3)) for a, b in out if b - a > 0.05]
 
 
 def _at_speech(chunks, frac: float, snap: float = 0.15) -> float:
@@ -268,7 +394,7 @@ def reel_cuts(curve, subs, seg_s: float, seg_e: float, t: Tempo, manual_cuts=(),
     auto = silence_cuts(curve, seg_s, seg_e, t) if curve is not None and len(curve) else []
     if t.protect_subs and auto:
         inside = [x for x in subs if x[1] > seg_s and x[0] < seg_e]
-        auto = subtract(auto, speech_in_subs(curve, inside, seg_s, seg_e, join=t.min_silence))
+        auto = subtract(auto, speech_in_subs(curve, inside, seg_s, seg_e, join=t.min_silence, line_db=t.protect_db))
     if t.cut_removed and orig_subs and curve is not None and len(curve):
         auto += removed_word_cuts(curve, orig_subs, subs, seg_s, seg_e)
     if t.sub_gaps:

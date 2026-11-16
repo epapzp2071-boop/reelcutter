@@ -262,10 +262,36 @@ def text_position(y: float, size: float | None, base_size: float, lines: int = 1
     return round(min(95.0, max(0.0, pos)), 1), int(min(260, max(30, round(px))))   # 레이어 글자 크기 범위
 
 
+def _similar(a: str, b: str) -> bool:
+    from difflib import SequenceMatcher
+    a, b = _key(a), _key(b)
+    if not a or not b:
+        return False
+    return a in b or b in a or SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.6
+
+
 def replace_subtitles(current, new, seg_s: float, seg_e: float):
-    """전체 자막에서 이 구간 줄(가운데가 구간 안)을 캡컷에서 가져온 줄로 바꾼다. 반환: (새 전체 자막, 바뀐 옛 줄)."""
-    inside = [x for x in current if seg_s <= (x[0] + x[1]) / 2 <= seg_e]
-    keep = [x for x in current if not (seg_s <= (x[0] + x[1]) / 2 <= seg_e)]
+    """전체 자막에서 이 구간 줄을 캡컷에서 가져온 줄로 바꾼다. 반환: (새 전체 자막, 바뀐 옛 줄).
+    구간 끝에 걸친 옛 줄(가운데가 구간 밖)이 가져온 줄과 같은 말이면 옛 줄을 빼고 가져온 줄을 그 끝까지 늘린다
+    (안 그러면 마지막·첫 자막이 두 번 나온다). 다른 말이면 구간 밖 부분만 남긴다."""
+    new = sorted([list(x) for x in new], key=lambda x: (x[0], x[1]))
+    inside, keep = [], []
+    for x in current:
+        s, e = float(x[0]), float(x[1])
+        if seg_s <= (s + e) / 2 <= seg_e:
+            inside.append(x)
+        elif e > seg_s and s < seg_e:                    # 구간 앞·끝에 걸친 줄
+            near = [y for y in new if y[0] < e and y[1] > s]
+            twin = next((y for y in (near[::-1] if s >= seg_s else near) if _similar(x[2], y[2])), None)
+            inside.append(x)
+            if twin is not None:
+                twin[0], twin[1] = min(twin[0], s), max(twin[1], e)   # 구간 밖 부분까지 그 줄로
+            elif s < seg_s:
+                keep.append((s, round(seg_s, 3), x[2]))
+            else:
+                keep.append((round(seg_e, 3), e, x[2]))
+        else:
+            keep.append(x)
     return sorted(keep + [tuple(x) for x in new]), inside
 
 

@@ -279,16 +279,22 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
                 last = (plan.keeps[-1][1] if plan.keeps else plan.seg_e) - 0.1
                 inputs.append(["-ss", f"{max(0.0, last):.3f}", "-t", "0.5", "-i", src_file])
                 ei = info
+            elif pic == "fast":                         # 원본 장면 빨리감기 (L × 배속 초를 L초에)
+                k = max(1.0, float(ending.ff_speed))
+                inputs.append(["-ss", f"{ending.src_in:.3f}", "-t", f"{L * k + 0.1:.3f}", "-i", src_file])
+                ei = info
             else:                                       # 원본 이어서
                 inputs.append(["-ss", f"{plan.seg_e:.3f}", "-t", f"{L:.3f}", "-i", src_file])
                 ei = info
             first = "trim=end_frame=1," if pic == "freeze" else ""
-            parts.append(f"[{ii}:v]{first}setpts=PTS-STARTPTS[env]")
+            fast = f"/{max(1.0, float(ending.ff_speed)):.6g}" if pic == "fast" else ""
+            parts.append(f"[{ii}:v]{first}setpts=(PTS-STARTPTS){fast}[env]")
             parts += _layout("[env]", "[enl]", o, W, H, "e", main=pic != "file")
             parts.append(f"[enl]{norm_for(ei)},tpad=stop_mode=clone:stop_duration={L:.3f},"
                          f"trim=end={L:.3f},setpts=PTS-STARTPTS[ev]")
             if pic != "freeze" and ei.get("has_audio") and bg > 0 and not (pic == "file" and is_image(ending.file)):
-                parts.append(f"[{ii}:a]{AUDIO_FMT},asetpts=PTS-STARTPTS,volume={bg:.3f},apad,atrim=end={L:.3f}[ea]")
+                tempo_ = f"{atempo_chain(max(1.0, float(ending.ff_speed)))}," if pic == "fast" else ""
+                parts.append(f"[{ii}:a]{AUDIO_FMT},asetpts=PTS-STARTPTS,{tempo_}volume={bg:.3f},apad,atrim=end={L:.3f}[ea]")
             else:
                 parts.append(f"anullsrc=r=48000:cl=stereo,atrim=end={L:.3f}[ea]")
             parts.append(f"{vcur}{acur}[ev][ea]concat=n=2:v=1:a=1[vend][aend]")
@@ -361,6 +367,10 @@ def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path
     ins_info = [media_info_any(x.file) for x in inserts]
     ov_info = [media_info_any(x.file) for x in overlays]
     end_info = media_info_any(ending.file) if ending and ending.picture == "file" and ending.mode == "append" else None
+    if ending and ending.fast and ending.fast_range()[1] > (info["duration"] or 0) + 0.05:
+        raise ffmpeg_utils.FFmpegError(f"빨리감기 엔딩에 쓸 원본이 모자랍니다 (원본 {ending.fast_range()[0]:.1f}초부터 "
+                                       f"{ending.length * ending.ff_speed:.1f}초 필요, 원본 길이 {info['duration']:.1f}초). "
+                                       "시작점을 앞당기거나 배속·길이를 줄이세요.")
     plan = Plan(seg_s, seg_e, cuts, inserts)
     if not plan.pieces:
         raise ffmpeg_utils.FFmpegError("남길 구간이 없습니다 (구간 전체가 컷).")

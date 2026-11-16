@@ -53,8 +53,10 @@ class Ending:
     mode: str = "append"            # "append"(뒤에 붙이기) | "over"(마지막 부분 위에)
     length: float = 5.0
     picture: str = "continue"       # append일 때 화면: "continue"(원본 이어서) | "freeze"(마지막 장면 정지) | "file"
+    #                                 | "fast"(원본 장면 빨리감기 — 노노그램 두는 장면 등)
     file: str = ""                  # picture == "file"일 때 영상·사진
-    src_in: float = 0.0
+    src_in: float = 0.0             # file: 파일 안 시작점 / fast: 원본 기준 시작점
+    ff_speed: float = 6.0           # fast: 빨리감기 배속 (원본 length × ff_speed초를 length초에 보여줌)
     bg_volume: float = 0.2          # 엔딩 동안 영상 소리 크기 (0 = 끔, 1 = 그대로)
     voice: str = ""                 # 목소리 파일 (녹음 또는 선택)
     voice_volume: float = 1.0
@@ -79,6 +81,15 @@ class Ending:
         if self.mode == "over":
             return max(0.0, view_length - self.length), view_length
         return view_length, view_length + self.length
+
+    @property
+    def fast(self) -> bool:
+        """원본 장면을 빨리 감아 뒤에 붙이는 엔딩."""
+        return self.active and self.mode == "append" and self.picture == "fast"
+
+    def fast_range(self) -> tuple[float, float]:
+        """빨리감기로 보여줄 원본 구간 (시작, 끝)."""
+        return self.src_in, self.src_in + self.length * max(1.0, self.ff_speed)
 
     def files(self) -> list[str]:
         out = [self.voice] if self.voice else []

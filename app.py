@@ -714,6 +714,39 @@ def _retime_subs(sel: str, seg_s: float, seg_e: float):
     S.retime_msg = ("ok", f"자막 {n}줄의 시간을 말소리에 맞췄습니다. 미리보기로 확인하세요.")
 
 
+def _strip_fillers(sel: str, seg_s: float, seg_e: float):
+    """🧹 말버릇 지우기: 구간 자막에서 늘인 말·뜻 없는 소리를 뺀다 (템포가 그 소리도 자름)."""
+    p = project()
+    cur = active_subs()
+    new, n = tempo.strip_fillers(cur, seg_s, seg_e)
+    if not n:
+        S.retime_msg = ("info", "이 구간 자막에 지울 말버릇이 없습니다 (이미 지웠거나 자막에 '..' 표시가 없음).")
+        return
+    S.filler_undo = {"sel": sel, "subtitles_edited": json.loads(json.dumps(p.subtitles_edited)),
+                     "subtitle_edits": dict(p.subtitle_edits)}
+    p.set_subtitles(new)
+    _carry_line_maps(cur, active_subs())
+    _reset_after_subs()
+    S.sub_ver = S.get("sub_ver", 0) + 1
+    clip = get_clip(sel)
+    t = clip_tempo(clip)
+    note = "" if (t is not None and t.cut_removed and not clip.get("keeps")) else \
+        " (템포 컷을 쓸 때 잘립니다 — 지금은 " + ("캡컷에서 가져온 컷을 쓰는 중" if clip.get("keeps")
+                                             else "'자막에서 지운 말은 소리도 자르기'가 꺼져 있음") + ")"
+    S.retime_msg = ("ok", f"말버릇 {n}개를 자막에서 뺐습니다. 그 말소리도 템포에서 잘립니다{note}.")
+
+
+def _strip_fillers_undo():
+    u = S.pop("filler_undo", None)
+    if not u:
+        return
+    p = project()
+    p.subtitles_edited, p.subtitle_edits = u["subtitles_edited"], u["subtitle_edits"]
+    _reset_after_subs()
+    S.sub_ver = S.get("sub_ver", 0) + 1
+    S.retime_msg = ("ok", "말버릇을 지우기 전으로 되돌렸습니다.")
+
+
 def _retime_undo():
     u = S.pop("retime_undo", None)
     if not u:
@@ -778,6 +811,13 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
                    "자막에서 지운 앞말(예: '그래요')은 건너뜁니다. 자막 싱크가 안 맞을 때 누르세요.")
     if S.get("retime_undo") and S.retime_undo["sel"] == sel:
         r2.button("↩️ 맞추기 전으로", key=f"retime_undo_{sel}", on_click=_retime_undo)
+    f1, f2 = st.columns([3, 2], vertical_alignment="center")
+    f1.button("🧹 말버릇 지우기 (이제.. · 그.. · 어 · 음)", key=f"filler_{sel}", on_click=_strip_fillers,
+              args=(sel, seg_s, seg_e),
+              help="이 구간 자막에서 길게 늘인 말('이제..', '그..' 처럼 자막에 ..이 붙은 말)과 '어', '음' 같은 소리를 뺍니다. "
+                   "자막에서 빠진 말은 템포의 '자막에서 지운 말은 소리도 자르기'로 소리도 함께 잘립니다.")
+    if S.get("filler_undo") and S.filler_undo["sel"] == sel:
+        f2.button("↩️ 지우기 전으로", key=f"filler_undo_{sel}", on_click=_strip_fillers_undo)
     if S.get("retime_msg"):
         kind, msg = S.pop("retime_msg")
         {"ok": st.success, "info": st.info}[kind](msg)
@@ -790,7 +830,8 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
     cur = t or tempo.Tempo.from_preset("natural")
     with st.expander("직접 조절", expanded=t is not None and t.preset == "custom"):
         keys = {f: f"tempo_{f}_{sel}_{ver}" for f in ("threshold_db", "min_silence", "padding", "sub_gaps",
-                                                      "gap_min", "gap_pad", "protect_subs", "cut_removed")}
+                                                      "gap_min", "gap_pad", "protect_subs", "cut_removed",
+                                                      "protect_db")}
         cb = dict(on_change=_tempo_custom, args=(sel, keys))
         c1, c2 = st.columns(2)
         c1.markdown("**소리 크기 기준**")
@@ -803,11 +844,15 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
         c1.slider("무음 앞뒤 여유 (초)", 0.0, 0.3, float(cur.padding), 0.01, key=keys["padding"], **cb)
         c2.markdown("**자막 사이 빈 틈**")
         c2.toggle("자막에서 지운 말은 소리도 자르기", bool(cur.cut_removed), key=keys["cut_removed"], **cb,
-                  help="자막을 고칠 때 줄 앞·뒤의 말(예: '그래요', 반복한 말)을 지웠으면, 소리에서 그 말이 있던 곳을 "
+                  help="자막을 고칠 때 지운 말(예: '그래요', '이제..', 반복한 말 — 줄 앞·가운데·뒤 모두)은 소리에서 그 말이 있던 곳을 "
                        "말 사이 틈으로 찾아 함께 자릅니다. 위치를 확실히 못 찾으면 자르지 않습니다.")
         c2.toggle("자막의 말소리는 자르지 않기", bool(cur.protect_subs), key=keys["protect_subs"], **cb,
                   help="자막 줄마다 그 줄의 목소리 크기를 기준으로 말소리를 찾아 남기고, 말 사이 마만 자릅니다. "
                        "무음 기준을 올려도 작게 말하는 사람의 말·자막이 사라지지 않습니다. 끄면 무음 기준만으로 자릅니다.")
+        c2.slider("말소리로 볼 범위 (그 줄 목소리 대비 dB)", 6.0, 30.0, float(cur.protect_db), 1.0,
+                  key=keys["protect_db"], **cb, disabled=not cur.protect_subs,
+                  help="그 줄에서 가장 큰 목소리보다 이만큼 작은 소리까지 말로 보고 남깁니다. "
+                       "줄이면 말끝·숨소리·늘어지는 소리까지 더 자르고(마가 더 줄어듦), 늘리면 작은 말소리까지 지킵니다.")
         c2.toggle("자막 사이 틈도 자르기", bool(cur.sub_gaps), key=keys["sub_gaps"], **cb)
         c2.slider("자막 앞뒤 여유 (초)", 0.0, 0.3, float(cur.gap_pad), 0.01, key=keys["gap_pad"], **cb,
                   help="말머리·말끝이 잘리면 늘리세요.")
@@ -1766,11 +1811,30 @@ def place_ending_subs(clip: dict, k: str, length: float):
     S.pop("preview", None)
 
 
+def _fast_ending(sel: str, start: float):
+    """⏩ 노노그램 빨리감기 엔딩: 릴스 끝 장면부터 원본 24초를 3초에 (8배), 영상 소리 30%."""
+    clip = get_clip(sel)
+    old = Ending.from_dict(clip.get("ending"))
+    clip["ending"] = Ending(enabled=True, mode="append", length=3.0, picture="fast", src_in=round(start, 3), ff_speed=8.0,
+                            bg_volume=0.3, voice=old.voice, voice_volume=old.voice_volume, subs=old.subs).to_dict()
+    # 입력칸 값을 직접 넣는다. 키만 지우면 브라우저가 기억하던 옛 값(엔딩 꺼짐 등)을 다시 보내 새 설정을 덮어쓴다.
+    k = f"end_{sel}"
+    S.update({f"{k}_on": True, f"{k}_mode": "append", f"{k}_pic": "fast", f"{k}_len": 3.0, f"{k}_bg": 30,
+              f"{k}_ffsp": 8.0, f"{k}_ffin": float(round(start, 1))})
+    S.pop("preview", None)
+    save()
+
+
 def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
     """엔딩 멘트: 릴스 뒤에 붙이거나 마지막 부분 위에. 영상 소리는 줄이고 내 목소리·엔딩 자막을 넣는다."""
     st.subheader("엔딩 멘트")
     end = Ending.from_dict(clip.get("ending"))
     k = f"end_{sel}"
+    q1, q2 = st.columns([3, 2], vertical_alignment="center")
+    q1.button("⏩ 노노그램 빨리감기 엔딩 바로 넣기", key=f"{k}_ffquick", on_click=_fast_ending, args=(sel, plan.seg_e),
+              help="릴스가 끝난 뒤 원본에서 노노그램을 두는 장면을 8배 빠르게 3초 붙입니다. 아래에서 시작점·배속·길이를 고칠 수 있습니다.")
+    if end.fast:
+        q2.caption(f"⏩ 빨리감기 엔딩 사용 중 ({end.ff_speed:g}배, {end.length:g}초)")
     on = st.toggle("엔딩 멘트 넣기", end.enabled, key=f"{k}_on",
                    help="영상 소리는 줄이고, 내 목소리(녹음·파일)와 엔딩 자막을 넣습니다. 배속은 적용하지 않습니다.")
     if not on:
@@ -1787,12 +1851,32 @@ def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
     length = c2.number_input("엔딩 길이 (초)", 0.5, 60.0, step=0.5, format="%.1f", key=f"{k}_len")
     bg = c3.slider("엔딩 동안 영상 소리 (%)", 0, 100, int(round(end.bg_volume * 100)), 5, key=f"{k}_bg",
                    help="0 = 영상 소리 끄기, 100 = 그대로") / 100
-    picture, file, src_in = end.picture, end.file, end.src_in
+    picture, file, src_in, ff_speed = end.picture, end.file, end.src_in, end.ff_speed
     if mode == "append":
-        picture = st.radio("엔딩 화면", ["continue", "freeze", "file"], index=["continue", "freeze", "file"].index(end.picture),
+        pics = ["continue", "fast", "freeze", "file"]
+        picture = st.radio("엔딩 화면", pics, index=pics.index(end.picture) if end.picture in pics else 0,
                            horizontal=True, key=f"{k}_pic",
-                           format_func={"continue": "원본 영상 이어서", "freeze": "마지막 장면 멈춤",
-                                        "file": "다른 영상·사진"}.get)
+                           format_func={"continue": "원본 영상 이어서", "fast": "⏩ 원본 빨리감기",
+                                        "freeze": "마지막 장면 멈춤", "file": "다른 영상·사진"}.get)
+        if picture == "fast":
+            dur = float((S.info or {}).get("duration") or 0)
+            S.setdefault(f"{k}_ffsp", float(end.ff_speed))
+            S.setdefault(f"{k}_ffin", float(end.src_in if end.picture == "fast" else plan.seg_e))
+            g1, g2 = st.columns(2)
+            ff_speed = g1.slider("빨리감기 배속", 2.0, 16.0, step=1.0, key=f"{k}_ffsp", format="%gx",
+                                 help="원본 '엔딩 길이 × 배속'초를 엔딩 길이 동안 빠르게 보여줍니다.")
+            src_in = g2.number_input("원본 어디서부터 (원본 초)", 0.0, max(0.0, dur - 0.5), step=1.0, format="%.1f",
+                                     key=f"{k}_ffin")
+            b1, b2 = st.columns(2)
+            b1.button("릴스 끝 장면부터", key=f"{k}_ff_here", width="stretch",
+                      on_click=lambda: S.update({f"{k}_ffin": float(plan.seg_e)}))
+            b2.button("원본 맨 끝 (판이 완성되는 장면)", key=f"{k}_ff_last", width="stretch",
+                      on_click=lambda: S.update({f"{k}_ffin": round(max(0.0, dur - S[f"{k}_len"] * S[f"{k}_ffsp"] - 0.2), 1)}))
+            need = length * ff_speed
+            st.caption(f"원본 {short_time(src_in)} ~ {short_time(src_in + need)} ({need:.0f}초)를 {length:g}초에 "
+                       f"{ff_speed:g}배로 보여줍니다. 소리는 '엔딩 동안 영상 소리'만큼 (빨라진 소리).")
+            if src_in + need > dur + 0.05:
+                st.warning(f"⚠️ 원본이 {src_in + need - dur:.1f}초 모자랍니다. 시작점을 앞당기거나 배속·길이를 줄이세요.")
         if picture == "file":
             S.setdefault(f"{k}_file", end.file)
             f1, f2 = st.columns([1, 4], vertical_alignment="bottom")
@@ -1863,7 +1947,7 @@ def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
         subs = [r for r in subs if r[1] > r[0]]
 
     new = Ending(enabled=True, mode=mode, length=round(length, 2), picture=picture, file=file, src_in=round(src_in, 3),
-                 bg_volume=bg, voice=voice, voice_volume=voice_volume, subs=subs)
+                 ff_speed=float(ff_speed), bg_volume=bg, voice=voice, voice_volume=voice_volume, subs=subs)
     if new.to_dict() != end.to_dict():
         subs_changed = new.subs != end.subs
         clip["ending"] = new.to_dict()
@@ -2523,6 +2607,11 @@ def _reset_clip_widgets(sel: str, clip: dict):
     for k in [k for k in S if isinstance(k, str) and k.startswith(CLIP_WIDGET_PREFIXES)]:
         del S[k]                                         # 입력칸이 바뀐 값으로 다시 그려지게
     S[f"s_{sel}"], S[f"e_{sel}"] = float(clip.get("start", 0.0)), float(clip.get("end", 0.0))
+    sp = float(clip.get("speed", 1.0))                   # 배속 칸도 값을 직접 (지우기만 하면 브라우저의 옛 배속이 덮어씀)
+    S[f"speed_{id(clip)}"] = sp if sp in SPEEDS else 1.0
+    end = Ending.from_dict(clip.get("ending"))           # 엔딩 칸도 같은 이유로
+    S.update({f"end_{sel}_on": end.enabled, f"end_{sel}_mode": end.mode, f"end_{sel}_pic": end.picture,
+              f"end_{sel}_len": float(end.length), f"end_{sel}_bg": int(round(end.bg_volume * 100))})
     S.tempo_ver = S.get("tempo_ver", 0) + 1
     S.pop("preview", None)
 
