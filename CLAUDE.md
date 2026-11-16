@@ -74,7 +74,10 @@ reelcutter/
 │  ├─ thumbnail.py           # 썸네일: 영상 장면/사진 + 큰 제목(`*강조*`) → JPG
 │  ├─ style.py               # 자막 스타일(폰트·색·위치) → ASS 파일, 설치된 폰트 목록(fontTools)
 │  ├─ export.py              # 구간 자르기 + 9:16 + 자막 입히기, 스타일 미리보기 한 장면
-│  └─ capcut_export.py       # (선택) pycapcut으로 캡컷 초안 생성 — 타임라인 그대로(본편 조각·끼워넣기·덮기·배속·자막 텍스트)
+│  ├─ capcut_export.py       # (선택) pycapcut으로 캡컷 초안 생성 — 타임라인 그대로(본편 조각·끼워넣기·덮기·배속·자막 텍스트)
+│  ├─ capcut_import.py       # 캡컷 초안 → 릴스로 되가져오기 (남긴 조각·배속·자막·고정 문구)
+│  ├─ speakers.py            # 화자 나누기(추측): 줄마다 목소리 높이 → 두 무리
+│  └─ clipstate.py           # 릴스(clip) 상태 규칙 한곳: 컷 방식·엔딩 종류·화자 켜기/끄기·요약·경고 (10장)
 ├─ prompts/
 │  ├─ highlight_ko.md        # 후보 추천 프롬프트 (시스템 프롬프트)
 │  └─ highlight_schema.json  # 후보 JSON 스키마 (4.2)
@@ -427,3 +430,53 @@ class ManualProvider:
 | `claude.cmd` 경유 시 인자 따옴표 깨짐 | 공식 설치본(`claude.exe`) 권장, `.cmd` 감지 시 경고, `manual` 대체 |
 | Claude Code 출력 형식 변경(업데이트) | `structured_output` 없으면 `LLMError`, 스키마 재검증 |
 | 로컬 모델 라이선스(NC) | `ollama` 선택 시 화면에 라이선스 안내 |
+
+## 10. 상태 지도 (암묵적 상태 머신 정리, 2026-11-16)
+
+릴스 설정(`clip`)은 project.json에 저장되는 dict이고 화면 상태는 Streamlit `st.session_state`(코드에서 `S`)다.
+"어떤 키가 있느냐"로 동작이 갈리는 곳을 아래처럼 정리했다. **상태를 판단하거나 바꿀 때는 표의 '한곳'만 쓴다** (app.py 곳곳에서 키를 직접 보지 말 것).
+
+### 10.1 릴스(clip) — 저장되는 상태
+
+| 상태 | 값 | 판단·전환하는 한곳 | 규칙 |
+|---|---|---|---|
+| 컷 방식 | `capcut` > `tempo` > `legacy` | `core.clipstate.cut_mode` / `use_tempo` / `use_capcut_keeps` (app: `clip_cut_mode`, `clip_cuts`) | `clip["keeps"]`가 있으면 캡컷 조각만 씀(템포 설정은 남아 있지만 쉼). 템포를 바꾸거나 '템포 컷으로'를 누르면 `keeps`를 버림. `legacy`는 릴스 템포를 정한 적 없고 `project.cuts`가 있을 때만 |
+| 엔딩 | `off` / `over` / `continue` / `fast` / `freeze` / `file` | `core.clipstate.ending_kind`, `core.compose.Ending` | `enabled`가 꺼져 있으면 나머지 값이 있어도 `off`. `fast`는 `src_in`(원본 기준)·`ff_speed`를 씀 |
+| 화자별 색 | 켜짐 / 꺼짐(보관) | `core.clipstate.set_speakers` | 끄면 `speakers` → `speakers_saved`로 옮겨 이름·색 보관, `line_speakers`는 그대로 |
+| 자막 줄 모양 | 레이어 > 화자 색 > 기본 | `core.export.line_layer_id` | 줄 키는 `line_key(원본 시작 시간)`. 자막 시간을 바꾸면 `LINE_MAPS`(line_layers·line_speakers)를 함께 옮긴다 (`_move_line_layer`, `_carry_line_maps`) |
+| 자막 원천 | SRT 그대로 / 고친 자막 | `Project.subtitles`, `set_subtitles` | `subtitles_edited`가 None이면 SRT. 고친 뒤에는 원래 SRT(`srt_subs()`)와 비교해 '지운 말'을 찾는다 |
+
+`clipstate.summary(clip)`는 화면 맨 위 **이 릴스 상태** 줄과 제작 기록 요약에, `clipstate.problems(clip, duration)`은 "설정했지만 영상에 안 들어가는 것" 경고에 쓴다. 새 상태를 추가하면 이 두 함수와 `tests/test_clipstate.py`에 넣는다.
+
+### 10.2 화면(session_state) — 저장되지 않는 상태
+
+| 상태 | 키 | 규칙 |
+|---|---|---|
+| 화면 단계 | `page`, `selected_hl` | 고르기 칸의 항목 글자가 바뀔 수 있으면 `keep_pick(key, options, default)` + `S[f"{key}__last"]` (10.3-①) |
+| 프로젝트 불러오기 | `project`, `info`, `curve`, `subs` | 넷은 항상 같이 정해진다 (`load_project`). 모듈 전역 `pj`, `curve`, `duration`은 매 실행 여기서 다시 잡는다 |
+| 알림 | `<자리>_msg` | 콜백에서 `flash(자리, 종류, 글)` (또는 `S.<자리>_msg = (종류, 글)`), 화면에서 `show_flash(자리)` 한 번. 종류: ok·info·warn·error |
+| 되돌리기 | `undo_stack` | 큰 작업 직전 `push_undo(이름, sel)`, 끝난 뒤 `undo_done()`. 화면은 `undo_button(...)`. **기능마다 따로 보관하지 말 것** — 순서를 바꿔 되돌리면 나중 작업이 사라진다. 맨 위부터만 되돌리고, 자막 전체 + 모든 릴스 설정을 되살린다 |
+| 캡컷 가져오기 | `cc_import` | 없음 → `{data}`(내용 확인) 또는 `{error}` → 적용하면 지움 |
+| 미리보기 | `preview` | 설정 해시가 파일 이름. 릴스 설정을 바꾸는 콜백은 `S.pop("preview", None)` |
+| 입력칸 새로 그리기 | `sub_ver`, `tempo_ver`, `end_<sel>_ver` | 값이 코드에서 바뀌는 입력칸은 키에 버전 번호를 붙이고, 바꾼 뒤 번호를 올린다 |
+| 자막 듣기 | `sub_play_req` → `sub_play_seen` / `sub_play_i` | 요청 번호가 바뀐 실행에서만 재생 대상을 정한다 |
+
+### 10.3 Streamlit에서 실제로 겪은 함정 (고치기 전에 읽을 것)
+
+① **고르기 칸(selectbox·radio)은 고른 항목을 '보이는 글자'로 기억한다.** 항목 글자에 시간·이름처럼 바뀌는 값이 들어가면, 바뀐 뒤 브라우저가 옛 글자를 보내 첫 항목으로 돌아간다 (캡컷 가져오기 뒤 다른 릴스가 열리던 오류). → `keep_pick` / `_pick_index`.
+② **입력칸 키를 지워서 값을 '초기화'하지 말 것.** 브라우저가 기억하던 옛 값을 다시 보내 새 설정을 덮는다 (빨리감기 엔딩이 꺼진 채 저장되던 오류). 값이 저장되는 입력칸은 콜백에서 `S[key] = 값`으로 직접 넣는다 → `sync_clip_widgets(sel, clip)`. 지워도 되는 것은 버전 번호가 붙는 키뿐.
+③ **AppTest는 ①②를 잡지 못한다** (브라우저처럼 옛 값을 보내지 않음). 이런 변경은 "브라우저가 옛 값을 보내도 맞는가"를 코드로 따져 보고, 가능하면 옛 값을 `session_state`에 직접 넣어 흉내 낸다.
+④ 콜백(`on_click`/`on_change`)은 스크립트보다 먼저 돈다 — 입력칸 값을 바꾸는 일은 콜백에서만. 같은 이름의 버튼 둘은 `key`가 필요하다. 펼침(expander) 안에 펼침은 못 넣는다(popover 사용).
+⑤ `core/` 모듈을 고치면 실행 중인 앱은 옛 모듈을 쓴다 → run.bat을 다시 켜야 한다 (ImportError·옛 동작의 흔한 원인).
+⑥ plotly는 메모리에 있는 pandas를 빌려 쓴다 → app.py 맨 위에서 `import pandas`를 먼저 한다.
+⑦ **③ 제작 기록 화면은 영상을 안 불러와도 보이도록 스크립트 중간에서 끝난다.** 그 화면의 콜백(`open_from_history` 등)이 부르는 함수·상수는 그보다 **위에** 정의돼 있어야 한다 (`sync_clip_widgets`, `SPEEDS`를 아래에 두었다가 NameError). 화면을 고치면 세 단계와 '기록에서 열기'를 모두 한 번씩 열어 본다.
+
+### 10.4 고친 뒤 확인하는 법 (에이전트용)
+
+- 단위 테스트: `python -m pytest -q tests` (실제 Claude 호출 없음, ffmpeg·pycapcut 없으면 해당 테스트는 건너뜀).
+- 화면 흐름: `streamlit.testing.v1.AppTest`로 **작업물 복사본**에서 돌린다. 실제 작업물을 건드리지 않게 실행 전에
+  `REELCUTTER_WORKSPACE`(복사본 폴더), `REELCUTTER_CACHE`, `REELCUTTER_EXPORT_DIR`, `CAPCUT_DRAFT_DIR`를 임시 폴더로 정한다 (`.env`보다 환경 변수가 우선).
+  `at.session_state["video_path"] = 원본 경로` → "불러오기" 버튼 → `page`를 편집 단계로 → `selected_hl` 선택 → 버튼은 `key`로 누른다.
+- 영상 결과는 직접 볼 수 없으니: 길이(`media_info`), 장면 모음(ffmpeg `tile`), 음량 곡선(`waveform`)으로 확인하고, **소리는 확인하지 못했다고 사용자에게 말한다.**
+- 파일은 UTF-8·LF로 쓴다 (`write_bytes(text.encode("utf-8"))`). 셸 here-doc에 한글을 넣으면 깨질 수 있어 패치 스크립트는 파일로 만들어 실행한다.
+

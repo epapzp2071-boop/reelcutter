@@ -18,7 +18,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-from core import cache, ffmpeg_utils, highlights, history, paths, speakers, sub_edit, sync, tempo, waveform
+from core import cache, clipstate, ffmpeg_utils, highlights, history, paths, speakers, sub_edit, sync, tempo, waveform
+from core.clipstate import CutMode
 from core.export import ExportOptions, audio_clip, export_clip, preview_options, render_style_frame
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
@@ -100,6 +101,88 @@ def keep_pick(key: str, options: list, default):
     if S.get(key) not in options:
         last = S.get(f"{key}__last")
         S[key] = last if last in options else default
+
+
+# ── 한 번만 보여주는 알림 ─────────────────────────────────────
+# 콜백에서 S.<자리>_msg = (종류, 글) 또는 flash(자리, 종류, 글)로 남기고, 화면에서 show_flash(자리)로 한 번 보여준다.
+FLASH_KIND = {"ok": "success", "info": "info", "warn": "warning", "error": "error"}
+
+
+def flash(slot: str, kind: str, msg: str):
+    S[f"{slot}_msg"] = (kind, msg)
+
+
+def show_flash(slot: str, where=None, default: str = "ok"):
+    """남겨 둔 알림을 한 번 보여주고 지운다. 글만 남긴 예전 방식(str)은 default 종류로."""
+    v = S.pop(f"{slot}_msg", None)
+    if not v:
+        return
+    kind, msg = v if isinstance(v, tuple) else (default, v)
+    getattr(where or st, FLASH_KIND.get(kind, "info"))(msg)
+
+
+# ── 되돌리기 (한 줄로 쌓는다) ───────────────────────────────────
+# 예전에는 기능마다 따로 보관해서(캡컷 가져오기·자막 시간 맞추기·말버릇 지우기) 순서를 바꿔 되돌리면 나중 작업이 조용히 사라졌다.
+# 이제 큰 작업 전에 push_undo로 자막·릴스 설정 전체를 쌓고, 맨 위(가장 최근 작업)부터만 되돌린다.
+UNDO_MAX = 10
+
+
+def _undo_state(p) -> dict:
+    return {"subtitles_edited": p.subtitles_edited, "subtitle_edits": p.subtitle_edits,
+            "highlights": p.highlights, "custom_clip": p.custom_clip}
+
+
+def _fingerprint(p) -> str:
+    return hashlib.md5(json.dumps(_undo_state(p), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def push_undo(label: str, sel: str):
+    """되돌릴 수 있는 작업을 하기 직전에 부른다."""
+    p = project()
+    stack = S.setdefault("undo_stack", [])
+    stack.append({"label": label, "sel": sel, "project": p.dir.name, "after": None,
+                  "state": json.loads(json.dumps(_undo_state(p), ensure_ascii=False))})
+    del stack[:-UNDO_MAX]
+
+
+def undo_done():
+    """작업을 마친 뒤 부른다 — 그 뒤에 다른 것을 고쳤는지 알아볼 수 있게 지금 모습을 기억해 둔다."""
+    stack = S.get("undo_stack") or []
+    if stack:
+        stack[-1]["after"] = _fingerprint(project())
+
+
+def undo_top() -> dict | None:
+    stack = S.get("undo_stack") or []
+    p = project()
+    return stack[-1] if stack and p and stack[-1]["project"] == p.dir.name else None
+
+
+def undo_last():
+    """가장 최근 작업 하나를 되돌린다 (버튼 콜백)."""
+    u = undo_top()
+    if not u:
+        return
+    S.undo_stack.pop()
+    p, st_ = project(), u["state"]
+    p.subtitles_edited, p.subtitle_edits = st_["subtitles_edited"], st_["subtitle_edits"]
+    p.highlights[:] = st_["highlights"]
+    p.custom_clip.clear()
+    p.custom_clip.update(st_["custom_clip"])
+    _reset_clip_widgets(u["sel"], get_clip(u["sel"]))
+    S.sub_ver = S.get("sub_ver", 0) + 1
+    flash("undo", "ok", f"되돌렸습니다: {u['label']}")
+
+
+def undo_button(where, key: str):
+    """가장 최근 작업을 되돌리는 버튼 (있을 때만). 그 뒤에 다른 것을 고쳤으면 함께 되돌아간다고 알려 준다."""
+    u = undo_top()
+    if not u:
+        return
+    where.button(f"↩️ 되돌리기: {u['label']}", key=key, on_click=undo_last,
+                 help="가장 최근에 한 큰 작업부터 차례로 되돌립니다 (최대 10번).")
+    if u.get("after") and u["after"] != _fingerprint(project()):
+        where.caption("⚠️ 이 작업 뒤에 고친 내용도 함께 되돌아갑니다.")
 
 
 def short_time(t: float) -> str:
@@ -247,14 +330,12 @@ def missing_files_panel():
         st.warning(S.pop("font_warning"))
     missing = project().missing_files()
     if not missing:
-        if S.get("relink_msg"):
-            st.success(S.pop("relink_msg"))
+        show_flash("relink")
         return
     with st.container(border=True):
         st.warning(f"찾을 수 없는 파일이 {len(missing)}개 있습니다. 다른 컴퓨터나 폴더로 옮겼다면 새 위치를 알려 주세요. "
                    "그 전까지 해당 파일을 쓰는 릴스는 내보낼 수 없습니다.")
-        if S.get("relink_msg"):
-            st.info(S.pop("relink_msg"))
+        show_flash("relink", default="info")
         st.button("📁 폴더를 골라 한 번에 찾기 (하위 폴더 포함, 같은 파일 이름)", on_click=relink_folder)
         for i, (label, path) in enumerate(missing):
             c1, c2 = st.columns([5, 1], vertical_alignment="center")
@@ -281,6 +362,29 @@ except FFmpegError as e:
 
 OPT_DEFAULTS = {"opt_aspect": "9:16", "opt_fill": "crop", "opt_fps": "30", "opt_burn": True, "opt_hdr": "mobius"}
 CLIP_WIDGET_PREFIXES = ("s_", "e_", "end_", "th_", "speed_", "sub_editor_", "sty_sample_", "capcut_name_", "ly_", "spk_")
+SPEEDS = [0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0]
+
+
+def sync_clip_widgets(sel: str, clip: dict):
+    """릴스 설정(clip)을 코드에서 바꾼 뒤, 화면 입력칸을 그 값에 맞춘다.
+    입력칸 키를 지우기만 하면 브라우저가 기억하던 옛 값을 다시 보내 새 설정을 덮어쓴다 (빨리감기 엔딩이 꺼진 채 저장되던 오류).
+    그래서 값이 저장되는 입력칸(구간·배속·엔딩)은 값을 직접 넣고, 나머지(버전 번호가 붙는 칸)는 지워서 새로 그린다."""
+    for k in [k for k in S if isinstance(k, str) and k.startswith(CLIP_WIDGET_PREFIXES)]:
+        del S[k]
+    if not clip:
+        return
+    S[f"s_{sel}"], S[f"e_{sel}"] = float(clip.get("start", 0.0)), float(clip.get("end", 0.0))
+    sp = float(clip.get("speed", 1.0))
+    S[f"speed_{id(clip)}"] = sp if sp in SPEEDS else 1.0
+    end = Ending.from_dict(clip.get("ending"))
+    S.update({f"end_{sel}_on": end.enabled, f"end_{sel}_mode": end.mode, f"end_{sel}_pic": end.picture,
+              f"end_{sel}_len": float(end.length), f"end_{sel}_bg": int(round(end.bg_volume * 100)),
+              f"end_{sel}_ffsp": float(min(16.0, max(2.0, end.ff_speed)))})
+    if end.picture == "fast":
+        S[f"end_{sel}_ffin"] = float(end.src_in)
+    S[f"spk_on_{sel}"] = clipstate.speakers_on(clip)
+    S.tempo_ver = S.get("tempo_ver", 0) + 1
+    S.pop("preview", None)
 
 
 def _project_json(d: Path) -> dict:
@@ -341,11 +445,10 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
         S.hist_msg = ("error", "이 릴스는 지금 프로젝트에 없습니다 (추천을 다시 받아 바뀌었을 수 있음). "
                                "'기록 당시 설정으로 열기'를 누르세요.")
         return
-    for k in [k for k in S if isinstance(k, str) and k.startswith(CLIP_WIDGET_PREFIXES)]:
-        del S[k]                                         # 예전 입력칸 값이 남아 되살린 설정을 덮지 않게
     # 그 영상을 만든 구간으로 연다 (내보낼 때 시작·끝을 조정하고 후보에 저장하지 않았을 수 있음).
     # 예전 파일에서 찾은 기록은 파일 이름의 초 단위 숫자라 1초 이내 차이는 저장된 값을 쓴다.
     c = _current_clip({"highlights": p.highlights, "custom_clip": p.custom_clip}, cid) or {}
+    sync_clip_widgets(cid, c)                            # 예전 입력칸 값이 남아 되살린 설정을 덮지 않게
     s0, e0 = entry["seg"]
     tol = 1.0 if entry.get("auto") else 0.001
     if e0 > s0 and (abs(c.get("start", -1) - s0) >= tol or abs(c.get("end", -1) - e0) >= tol):
@@ -361,20 +464,7 @@ def delete_record(project_dir: str, entry_id: str):
 
 
 def clip_summary(clip: dict) -> str:
-    bits = []
-    if clip.get("layers"):
-        bits.append(f"자막 레이어 {len(clip['layers'])}")
-    if clip.get("speed", 1.0) != 1.0:
-        bits.append(f"배속 {clip['speed']:g}x")
-    if clip.get("inserts"):
-        bits.append(f"끼워넣기 {len(clip['inserts'])}")
-    if clip.get("overlays"):
-        bits.append(f"덮기 {len(clip['overlays'])}")
-    if (clip.get("ending") or {}).get("enabled"):
-        bits.append("엔딩 멘트")
-    if (clip.get("thumbnail") or {}).get("text"):
-        bits.append("썸네일")
-    return " · ".join(bits)
+    return " · ".join(clipstate.summary(clip))
 
 
 def history_list():
@@ -383,9 +473,7 @@ def history_list():
         for d in [x for x in ws.iterdir() if (x / "project.json").is_file()] if ws.is_dir() else []:
             history.backfill(d)
         S.hist_backfilled = True
-    if S.get("hist_msg"):
-        kind, msg = S.pop("hist_msg")
-        (st.success if kind == "ok" else st.error)(msg)
+    show_flash("hist")
     entries = history.all_entries()
     if not entries:
         st.info("아직 내보낸 릴스가 없습니다. ② 편집·내보내기에서 mp4를 내보내거나 캡컷 프로젝트를 만들면 여기에 남습니다.")
@@ -466,8 +554,7 @@ def cache_panel():
         S.pop("preview", None)
         S.cache_msg = f"{cnt}개, {cache.human(freed)}를 지웠습니다."
         st.rerun()
-    if S.get("cache_msg"):
-        st.success(S.pop("cache_msg"))
+    show_flash("cache")
 
 
 def _set_workspace(ws):
@@ -565,8 +652,7 @@ def cloud_panel():
             st.caption("아직 이 클라우드 위치에 작업이 없습니다. 다른 PC에서 먼저 '클라우드로 옮기기'를 하고, 동기화가 끝난 뒤 여기서 연결하세요.")
         st.button("이 클라우드 위치 연결", type="primary", disabled=dst.resolve() == cur.resolve(),
                   on_click=lambda: (_set_workspace(dst), S.update(cloud_msg="연결했습니다. 왼쪽 '📂 작업 목록에서 열기'에서 작업을 고르세요.")))
-    if S.get("cloud_msg"):
-        st.success(S.pop("cloud_msg"))
+    show_flash("cloud")
     if paths.is_custom_workspace():
         with st.expander("이 PC의 원래 위치로 되돌리기"):
             st.caption(f"`{paths.default_workspace()}` 를 다시 씁니다. 클라우드의 작업은 지워지지 않습니다.")
@@ -656,11 +742,17 @@ def get_clip(sel: str) -> dict:
     return next((h for h in pj.highlights if h.get("id") == sel), pj.custom_clip)
 
 
+def clip_cut_mode(clip: dict) -> CutMode:
+    """이 릴스를 무엇으로 자르는지 (캡컷 조각 / 템포 / 예전 전체 컷) — 판단은 core.clipstate 한곳에서."""
+    return clipstate.cut_mode(clip, bool(project().cuts))
+
+
 def clip_tempo(clip: dict):
-    """이 릴스의 템포 설정. None = 예전 방식(① 무음 컷 단계에서 정한 전체 컷 pj.cuts를 그대로 씀)."""
+    """이 릴스의 템포 설정. None = 예전 방식(① 무음 컷 단계에서 정한 전체 컷 pj.cuts를 그대로 씀).
+    캡컷 조각을 쓰는 동안에도 '템포 컷으로' 돌아갈 때 쓸 설정을 돌려준다."""
     if clip.get("tempo"):
         return tempo.Tempo.from_dict(clip["tempo"])
-    if pj.cuts:
+    if clipstate.cut_mode({**clip, "keeps": None}, bool(project().cuts)) is CutMode.LEGACY:
         return None
     return tempo.Tempo.from_preset(tempo.DEFAULT_PRESET)
 
@@ -675,18 +767,18 @@ def srt_subs() -> list[tuple]:
 def clip_cuts(clip: dict, seg_s: float, seg_e: float):
     """(이 릴스에 적용할 컷 전체, 그중 자동으로 자른 마) — 모두 원본 기준.
     캡컷에서 가져온 릴스면 캡컷에서 남긴 조각(clip["keeps"]) 밖을 모두 자른다."""
-    if clip.get("keeps"):
+    mode = clip_cut_mode(clip)
+    if mode is CutMode.CAPCUT:
         auto = cuts_of_keeps(clip["keeps"], seg_s, seg_e)
-        return merge_cuts(list(auto) + [tuple(c) for c in pj.manual_cuts]), list(auto)
-    t = clip_tempo(clip)
-    auto = [tuple(c) for c in pj.cuts] if t is None else \
-        tempo.reel_cuts(curve, active_subs(), seg_s, seg_e, t, orig_subs=srt_subs())
+    elif mode is CutMode.LEGACY:
+        auto = [tuple(c) for c in pj.cuts]
+    else:
+        auto = tempo.reel_cuts(curve, active_subs(), seg_s, seg_e, clip_tempo(clip), orig_subs=srt_subs())
     return merge_cuts(list(auto) + [tuple(c) for c in pj.manual_cuts]), list(auto)
 
 
 def _tempo_changed(sel: str, t):
-    get_clip(sel)["tempo"] = t.to_dict()
-    get_clip(sel).pop("keeps", None)                    # 템포를 다시 정하면 캡컷에서 가져온 컷 대신 템포로 자른다
+    clipstate.use_tempo(get_clip(sel), t.to_dict())     # 템포를 다시 정하면 캡컷에서 가져온 컷 대신 템포로 자른다
     save()
     S.pop("preview", None)
     S.tempo_ver = S.get("tempo_ver", 0) + 1            # 슬라이더를 새 값으로 다시 그림
@@ -700,10 +792,7 @@ def _retime_subs(sel: str, seg_s: float, seg_e: float):
     if not n:
         S.retime_msg = ("info", "이미 말소리에 맞춰져 있습니다 (바꿀 줄 없음).")
         return
-    S.retime_undo = {"sel": sel, "subtitles_edited": json.loads(json.dumps(p.subtitles_edited)),
-                     "subtitle_edits": dict(p.subtitle_edits),
-                     "line_layers": {c.get("id", "__custom__"): {n: dict(c.get(n) or {}) for n in LINE_MAPS}
-                                     for c in p.highlights + [p.custom_clip]}}
+    push_undo("자막 시간을 말소리에 맞추기", sel)
     moved = {line_key(a[0]): line_key(round(b[0], 3)) for a, b in zip(cur, new) if line_key(a[0]) != line_key(b[0])}
     for c in p.highlights + [p.custom_clip]:
         for name in LINE_MAPS:
@@ -711,6 +800,7 @@ def _retime_subs(sel: str, seg_s: float, seg_e: float):
                 c[name] = {moved.get(k, k): v for k, v in c[name].items()}
     p.set_subtitles(new)
     _reset_after_subs()
+    undo_done()
     S.retime_msg = ("ok", f"자막 {n}줄의 시간을 말소리에 맞췄습니다. 미리보기로 확인하세요.")
 
 
@@ -722,42 +812,18 @@ def _strip_fillers(sel: str, seg_s: float, seg_e: float):
     if not n:
         S.retime_msg = ("info", "이 구간 자막에 지울 말버릇이 없습니다 (이미 지웠거나 자막에 '..' 표시가 없음).")
         return
-    S.filler_undo = {"sel": sel, "subtitles_edited": json.loads(json.dumps(p.subtitles_edited)),
-                     "subtitle_edits": dict(p.subtitle_edits)}
+    push_undo("말버릇 지우기", sel)
     p.set_subtitles(new)
     _carry_line_maps(cur, active_subs())
     _reset_after_subs()
     S.sub_ver = S.get("sub_ver", 0) + 1
+    undo_done()
     clip = get_clip(sel)
-    t = clip_tempo(clip)
-    note = "" if (t is not None and t.cut_removed and not clip.get("keeps")) else \
-        " (템포 컷을 쓸 때 잘립니다 — 지금은 " + ("캡컷에서 가져온 컷을 쓰는 중" if clip.get("keeps")
-                                             else "'자막에서 지운 말은 소리도 자르기'가 꺼져 있음") + ")"
+    mode, t = clip_cut_mode(clip), clip_tempo(clip)
+    note = "" if (mode is CutMode.TEMPO and t.cut_removed) else \
+        " (템포 컷을 쓸 때 잘립니다 — 지금은 " + ("'자막에서 지운 말은 소리도 자르기'가 꺼져 있음" if mode is CutMode.TEMPO
+                                             else clipstate.CUT_LABEL[mode] + "을 쓰는 중") + ")"
     S.retime_msg = ("ok", f"말버릇 {n}개를 자막에서 뺐습니다. 그 말소리도 템포에서 잘립니다{note}.")
-
-
-def _strip_fillers_undo():
-    u = S.pop("filler_undo", None)
-    if not u:
-        return
-    p = project()
-    p.subtitles_edited, p.subtitle_edits = u["subtitles_edited"], u["subtitle_edits"]
-    _reset_after_subs()
-    S.sub_ver = S.get("sub_ver", 0) + 1
-    S.retime_msg = ("ok", "말버릇을 지우기 전으로 되돌렸습니다.")
-
-
-def _retime_undo():
-    u = S.pop("retime_undo", None)
-    if not u:
-        return
-    p = project()
-    p.subtitles_edited, p.subtitle_edits = u["subtitles_edited"], u["subtitle_edits"]
-    for c in p.highlights + [p.custom_clip]:
-        if c.get("id", "__custom__") in u["line_layers"]:
-            c.update(u["line_layers"][c.get("id", "__custom__")])
-    _reset_after_subs()
-    S.retime_msg = ("ok", "자막 시간을 맞추기 전으로 되돌렸습니다.")
 
 
 def _reset_after_subs():
@@ -768,7 +834,9 @@ def _reset_after_subs():
 
 
 def _drop_keeps(sel: str):
-    get_clip(sel).pop("keeps", None)
+    push_undo("템포 컷으로 바꾸기", sel)
+    clipstate.use_tempo(get_clip(sel))
+    undo_done()
     save()
     S.pop("preview", None)
 
@@ -800,7 +868,7 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
                "잘라 촘촘하고 빠르게 만듭니다. 이 릴스에만 적용됩니다.")
     t = clip_tempo(clip)
     ver = S.get("tempo_ver", 0)
-    if clip.get("keeps"):
+    if clip_cut_mode(clip) is CutMode.CAPCUT:
         k1, k2 = st.columns([4, 1], vertical_alignment="center")
         k1.info("✂️ **캡컷에서 가져온 컷**을 쓰고 있습니다 (캡컷에서 남긴 조각만 씀). 아래에서 세기를 고르거나 "
                 "오른쪽 버튼을 누르면 이 프로그램의 템포 컷으로 돌아갑니다.")
@@ -809,18 +877,13 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
     r1.button("🎯 자막 시간을 말소리에 맞추기", key=f"retime_{sel}", on_click=_retime_subs, args=(sel, seg_s, seg_e),
               help="이 구간 자막의 시작을 실제 말이 시작하는 곳으로, 한 줄을 나눈 곳은 말 사이 틈으로 옮깁니다. "
                    "자막에서 지운 앞말(예: '그래요')은 건너뜁니다. 자막 싱크가 안 맞을 때 누르세요.")
-    if S.get("retime_undo") and S.retime_undo["sel"] == sel:
-        r2.button("↩️ 맞추기 전으로", key=f"retime_undo_{sel}", on_click=_retime_undo)
+    undo_button(r2, f"undo_tempo_{sel}")
     f1, f2 = st.columns([3, 2], vertical_alignment="center")
     f1.button("🧹 말버릇 지우기 (이제.. · 그.. · 어 · 음)", key=f"filler_{sel}", on_click=_strip_fillers,
               args=(sel, seg_s, seg_e),
               help="이 구간 자막에서 길게 늘인 말('이제..', '그..' 처럼 자막에 ..이 붙은 말)과 '어', '음' 같은 소리를 뺍니다. "
                    "자막에서 빠진 말은 템포의 '자막에서 지운 말은 소리도 자르기'로 소리도 함께 잘립니다.")
-    if S.get("filler_undo") and S.filler_undo["sel"] == sel:
-        f2.button("↩️ 지우기 전으로", key=f"filler_undo_{sel}", on_click=_strip_fillers_undo)
-    if S.get("retime_msg"):
-        kind, msg = S.pop("retime_msg")
-        {"ok": st.success, "info": st.info}[kind](msg)
+    show_flash("retime")
     if t is None:
         st.info("이 릴스는 예전 방식(전체 영상에 같은 기준으로 자른 무음 컷)을 쓰고 있습니다. "
                 "아래에서 세기를 고르면 이 릴스만의 템포로 바뀝니다.")
@@ -991,9 +1054,7 @@ def page_highlights():
     focus = st.text_input("원하는 주제·키워드 (선택)", key="hl_focus", placeholder="예: 육아, 게임, 학교 이야기",
                           help="적으면 그 주제와 관련된 구간을 우선해서 고릅니다.")
     existing = pj.highlights if add and pj.highlights else None
-    if S.get("hl_msg"):
-        kind, msg = S.pop("hl_msg")
-        (st.success if kind == "ok" else st.warning)(msg)
+    show_flash("hl")
 
     if S.provider == "claude_cli":
         p = get_provider("claude_cli", model=os.getenv("CLAUDE_MODEL") or None)
@@ -1192,9 +1253,7 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
             q1.text_input("이름", key="style_preset_name", placeholder="예: 메이플 흰 글씨",
                           help="같은 이름이 있으면 덮어씁니다. 작업 폴더(클라우드면 다른 PC와 공유)에 저장됩니다.")
             q2.button("지금 스타일 저장", width="stretch", on_click=store_style_preset)
-        if S.get("style_msg"):
-            kind, msg = S.pop("style_msg")
-            (st.success if kind == "ok" else st.error)(msg)
+        show_flash("style")
 
     style = current_style()
     if style.to_dict() != pj.subtitle_style:
@@ -1331,11 +1390,8 @@ SPK_MARK = "①②③④"
 
 
 def _spk_toggle(sel: str):
-    clip = _clip_of(sel)
-    if S.get(f"spk_on_{sel}"):
-        clip["speakers"] = clip.pop("speakers_saved", None) or speakers.default_speakers(current_style().color)
-    else:
-        clip["speakers_saved"] = clip.pop("speakers", [])   # 다시 켜면 이름·색·줄 지정 그대로
+    # 다시 켜면 이름·색·줄 지정 그대로 (core.clipstate)
+    clipstate.set_speakers(_clip_of(sel), bool(S.get(f"spk_on_{sel}")), speakers.default_speakers(current_style().color))
     S.pop("preview", None)
     save()
 
@@ -1383,6 +1439,7 @@ def _spk_guess(sel: str, seg_s: float, seg_e: float):
     except FFmpegError as e:
         S.spk_msg = ("error", f"소리를 읽지 못했습니다: {e}")
         return
+    push_undo("목소리로 화자 나누기", sel)
     m = clip.setdefault("line_speakers", {})
     n = [0, 0]
     for ln, g in zip(lines, r["groups"]):
@@ -1392,6 +1449,7 @@ def _spk_guess(sel: str, seg_s: float, seg_e: float):
     S.pop("preview", None)
     save()
     S.sub_ver = S.get("sub_ver", 0) + 1                 # 줄마다 고르는 칸을 새 값으로
+    undo_done()
     msg = (f"목소리 높이로 나눴습니다: {sps[0]['name']} {n[0]}줄, {sps[1]['name']} {n[1]}줄 "
            f"(두 목소리 차이 {r['gap']}반음). 틀린 줄은 줄마다 고치세요.")
     S.spk_msg = ("ok" if r["sure"] else "warn",
@@ -1423,9 +1481,7 @@ def speaker_panel(sel: str, seg_s: float, seg_e: float):
                        "남녀처럼 목소리 높이가 다르면 잘 맞고, 비슷하면 틀릴 수 있어 줄마다 확인하세요.")
         b2.button("➕ 화자 추가", key=f"spk_add_{sel}", on_click=_spk_add, args=(sel,), disabled=len(sps) >= 4,
                   width="stretch")
-        if S.get("spk_msg"):
-            kind, msg = S.pop("spk_msg")
-            {"ok": st.success, "warn": st.warning, "error": st.error}[kind](msg)
+        show_flash("spk")
 
 
 def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
@@ -1523,8 +1579,7 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
                          on_change=_spk_line, args=(sel, s, pk_))
                 if line_layers.get(line_key(s)) in sub_layers:
                     st.caption("이 줄은 다른 자막 레이어를 써서 그 레이어 색으로 나옵니다.")
-            if S.get("sub_msg"):
-                st.warning(S.pop("sub_msg"))
+            show_flash("sub", default="warn")
 
             words = sub_edit.tokens(text)
             if len(words) >= 2:
@@ -1644,7 +1699,6 @@ def timeline_figure(plan: Plan, overlays, ending: Ending | None = None) -> go.Fi
     return fig
 
 
-SPEEDS = [0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0]
 
 
 def speed_control(clip: dict):
@@ -1814,6 +1868,7 @@ def place_ending_subs(clip: dict, k: str, length: float):
 def _fast_ending(sel: str, start: float):
     """⏩ 노노그램 빨리감기 엔딩: 릴스 끝 장면부터 원본 24초를 3초에 (8배), 영상 소리 30%."""
     clip = get_clip(sel)
+    push_undo("빨리감기 엔딩 넣기", sel)
     old = Ending.from_dict(clip.get("ending"))
     clip["ending"] = Ending(enabled=True, mode="append", length=3.0, picture="fast", src_in=round(start, 3), ff_speed=8.0,
                             bg_volume=0.3, voice=old.voice, voice_volume=old.voice_volume, subs=old.subs).to_dict()
@@ -1823,6 +1878,7 @@ def _fast_ending(sel: str, start: float):
               f"{k}_ffsp": 8.0, f"{k}_ffin": float(round(start, 1))})
     S.pop("preview", None)
     save()
+    undo_done()
 
 
 def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
@@ -2331,9 +2387,7 @@ def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: fl
         r2.button("➕ 이 레이어 추가", on_click=_add_layer_from_preset, args=(sel,), width="stretch")
         r3.button("🗑 저장 삭제", on_click=_del_layer_preset, args=(sel,), width="stretch",
                   help="저장 목록에서만 지웁니다. 이미 넣은 레이어는 그대로 있습니다")
-    if S.get("ly_msg"):
-        kind, msg = S.pop("ly_msg")
-        (st.success if kind == "ok" else st.error)(msg)
+    show_flash("ly")
     layers = clip.get("layers") or []
     if not layers:
         return
@@ -2344,6 +2398,17 @@ def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: fl
     t = (in_seg[0][0] + in_seg[0][1]) / 2 if in_seg else seg_s + 0.5
     for L in list(layers):
         layer_editor(sel, clip, L, o, fmap, sample, t)
+
+
+def clip_status(sel: str, clip: dict):
+    """이 릴스가 지금 어떤 상태인지 한 줄로 (컷 방식·배속·화자·엔딩…), 뜻대로 안 나올 설정은 경고로. 되돌리기도 여기서."""
+    bits = clipstate.summary(clip, bool(pj.cuts), with_cut=True)
+    a, b = st.columns([3, 2], vertical_alignment="center")
+    a.caption("**이 릴스 상태** — " + " · ".join(bits))
+    undo_button(b, f"undo_top_{sel}")
+    for msg in clipstate.problems(clip, duration):
+        st.warning("⚠️ " + msg)
+    show_flash("undo")
 
 
 def page_edit():
@@ -2377,12 +2442,12 @@ def page_edit():
               help="같은 후보로 구간을 바꿔 릴스를 여러 개 만들면 썸네일·엔딩·끼워넣기 설정을 함께 쓰게 됩니다. "
                    "새 후보로 복사하면 지금 설정을 가진 별도의 릴스가 되어 서로 영향을 주지 않습니다.")
 
-    if S.get("copy_msg"):
-        st.success(S.pop("copy_msg"))
+    show_flash("copy")
     clip = h if h else pj.custom_clip
     if not h and (clip.get("start"), clip.get("end")) != (seg_s, seg_e):
         clip["start"], clip["end"] = round(seg_s, 3), round(seg_e, 3)
         save()
+    clip_status(sel, clip)
     media_panel(clip, seg_s, seg_e)
     cuts = clip_cuts(clip, seg_s, seg_e)[0]
     inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
@@ -2461,8 +2526,7 @@ def page_edit():
     d2.button("폴더 바꾸기…", width="stretch", on_click=pick_export_dir,
               help="이 PC에서 내보내는 모든 릴스를 이 폴더 아래 릴스 이름 폴더에 저장합니다.")
     d3.button("기본으로", width="stretch", disabled=not custom_dir, on_click=set_export_dir, args=(None,))
-    if S.get("export_dir_msg"):
-        st.error(S.pop("export_dir_msg"))
+    show_flash("export_dir", default="error")
     st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)"
                + (f" — '{base_name}' 이름은 다른 릴스가 쓰고 있어 번호를 붙였습니다." if title != base_name else ""))
     if not burn and in_seg:
@@ -2520,10 +2584,6 @@ def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, on_done=None):
 
 # ── 캡컷 → 다시 가져오기: 캡컷에서 컷·자막을 고친 뒤 내보내기(HDR 색 변환·자막 입히기)는 여기서 ──────────
 
-def _deep(x):
-    return json.loads(json.dumps(x, ensure_ascii=False))
-
-
 def _cc_folder() -> Path:
     return Path(S.get("capcut_dir", "").strip().strip('"'))
 
@@ -2552,8 +2612,7 @@ def _cc_apply(sel: str):
     if not res or res.get("sel") != sel or "data" not in res:
         return
     r, p, clip = res["data"], project(), get_clip(sel)
-    S.cc_undo = {"sel": sel, "clip": _deep(clip), "subtitles_edited": _deep(p.subtitles_edited),
-                 "subtitle_edits": dict(p.subtitle_edits), "name": res["name"]}
+    push_undo(f"캡컷 '{res['name']}' 가져오기", sel)
     seg_s, seg_e = r["seg"]
     # 자막: 이 구간 줄을 캡컷 줄로 바꾸고, 줄마다 고른 레이어는 같은 자리의 옛 줄에서 이어받는다
     new_all, old_in = replace_subtitles(active_subs(), r["subs"], seg_s, seg_e)
@@ -2572,7 +2631,8 @@ def _cc_apply(sel: str):
             new_ls[line_key(round(a, 3))] = ls[line_key(old[0])]
     clip["line_speakers"] = new_ls
     p.set_subtitles(new_all)
-    clip.update(start=round(seg_s, 3), end=round(seg_e, 3), keeps=r["keeps"], speed=r["speed"],
+    clipstate.use_capcut_keeps(clip, r["keeps"])
+    clip.update(start=round(seg_s, 3), end=round(seg_e, 3), speed=r["speed"],
                 inserts=[x.to_dict() for x in r["inserts"]], overlays=[x.to_dict() for x in r["overlays"]],
                 line_layers=new_ll, capcut_import={"draft": res["name"], "time": round(time.time(), 1)})
     # 고정 문구: 같은 레이어(트랙 이름·같은 글자·하나뿐인 문구)를 찾아 글자만 바꾸고, 없으면 새로 만든다
@@ -2597,6 +2657,7 @@ def _cc_apply(sel: str):
                            "end": when[1], "effect": "none", "enabled": True,
                            "style": {**base, "position": pos, "size": size, "max_chars": 20, "max_lines": 4}})
     _reset_clip_widgets(sel, clip)
+    undo_done()
     S.cc_msg = ("ok", f"캡컷 '{res['name']}'의 컷·배속·자막을 이 릴스에 넣었습니다. 미리보기로 확인한 뒤 "
                       "**mp4 + SRT 내보내기**를 누르세요 (HDR 색 변환·자막 입히기는 여기서 합니다).")
     S.pop("cc_import", None)
@@ -2604,40 +2665,15 @@ def _cc_apply(sel: str):
 
 def _reset_clip_widgets(sel: str, clip: dict):
     save()
-    for k in [k for k in S if isinstance(k, str) and k.startswith(CLIP_WIDGET_PREFIXES)]:
-        del S[k]                                         # 입력칸이 바뀐 값으로 다시 그려지게
-    S[f"s_{sel}"], S[f"e_{sel}"] = float(clip.get("start", 0.0)), float(clip.get("end", 0.0))
-    sp = float(clip.get("speed", 1.0))                   # 배속 칸도 값을 직접 (지우기만 하면 브라우저의 옛 배속이 덮어씀)
-    S[f"speed_{id(clip)}"] = sp if sp in SPEEDS else 1.0
-    end = Ending.from_dict(clip.get("ending"))           # 엔딩 칸도 같은 이유로
-    S.update({f"end_{sel}_on": end.enabled, f"end_{sel}_mode": end.mode, f"end_{sel}_pic": end.picture,
-              f"end_{sel}_len": float(end.length), f"end_{sel}_bg": int(round(end.bg_volume * 100))})
-    S.tempo_ver = S.get("tempo_ver", 0) + 1
-    S.pop("preview", None)
-
-
-def _cc_undo():
-    u = S.pop("cc_undo", None)
-    if not u:
-        return
-    p, clip = project(), get_clip(u["sel"])
-    clip.clear()
-    clip.update(u["clip"])
-    p.subtitles_edited, p.subtitle_edits = u["subtitles_edited"], u["subtitle_edits"]
-    _reset_clip_widgets(u["sel"], clip)
-    S.cc_msg = ("ok", f"캡컷 '{u['name']}'에서 가져오기 전으로 되돌렸습니다.")
+    sync_clip_widgets(sel, clip)
 
 
 def capcut_import_panel(sel: str, clip: dict):
     st.subheader("캡컷에서 다시 가져오기")
     st.caption("캡컷에서 컷·자막·배속을 고친 뒤 이 릴스로 다시 가져옵니다. 내보내기는 여기서 하므로 휴대폰 HDR 영상의 "
                "색 변환과 자막 스타일이 그대로 적용됩니다. 캡컷의 색보정·필터·효과·글꼴·자막 모양은 가져오지 않습니다.")
-    if S.get("cc_msg"):
-        kind, msg = S.pop("cc_msg")
-        (st.success if kind == "ok" else st.error)(msg)
-    u = S.get("cc_undo")
-    if u and u["sel"] == sel:
-        st.button(f"↩️ '{u['name']}' 가져오기 전으로 되돌리기", key=f"cc_undo_{sel}", on_click=_cc_undo)
+    show_flash("cc")
+    undo_button(st, f"undo_cc_{sel}")
     drafts = list_drafts(_cc_folder())
     if not drafts:
         st.info("캡컷 초안 폴더에 프로젝트가 없습니다. 위 **캡컷 초안 폴더** 경로를 확인하세요.")
