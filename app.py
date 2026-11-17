@@ -27,7 +27,7 @@ from core.project import Project, list_projects
 from core.project import (delete_layer_preset, delete_style_preset, load_default_style, load_layer_presets,
                           load_style_presets, same_file, save_layer_preset,
                           save_default_style, save_style_preset)
-from core.style import ALIGNS, EFFECTS, SubtitleStyle, list_fonts, read_font_faces
+from core.style import ALIGNS, BOX_SHAPES, EFFECTS, SubtitleStyle, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.capcut_import import cuts_of_keeps, import_draft, keep_markup, list_drafts, replace_subtitles, text_position
@@ -1181,6 +1181,21 @@ def _reset_transform(key):
         S[key(f)] = v
 
 
+def _tape_style(key):
+    """테이프 느낌 자막바 한 번에: 황토색 띠(불투명) + 진한 갈색 글자, 테두리 없음. key(필드) → 위젯 키."""
+    old = str(S.get(key("color"), "")).upper()
+    S.update({key("box"): True, key("box_shape"): "tape", key("box_color"): "#D2AA63", key("box_opacity"): 1.0,
+              key("color"): "#442D00", key("bold"): True})
+    if key("color") == "sty_color" and project():        # 기본 자막: 첫 화자가 자막 색을 그대로 따르고 있었으면 같이 바꾼다
+        sel = S.get("selected_hl")
+        sps = get_clip(sel).get("speakers") or []
+        if sps and str(sps[0].get("color", "")).upper() == old:
+            sps[0]["color"] = "#442D00"
+            S[f"spk_color_{sel}_{sps[0]['id']}"] = "#442D00"
+            save()
+    S.pop("preview", None)
+
+
 def transform_controls(container, key):
     """편집 프로그램식 글자 변형 (늘이기·회전·자간·기울임·밑줄·정렬·투명도). key(필드) → 위젯 키."""
     changed = sum(S.get(key(f), v) != v for f, v in TRANSFORM_DEFAULTS.items())
@@ -1228,6 +1243,10 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         d1, d2 = b.columns(2)
         d1.color_picker("박스 색", key="sty_box_color", disabled=not S.sty_box)
         d2.slider("박스 불투명도", 0.0, 1.0, step=0.05, key="sty_box_opacity", disabled=not S.sty_box)
+        b.radio("배경 모양", list(BOX_SHAPES), format_func=BOX_SHAPES.get, key="sty_box_shape", horizontal=True,
+                disabled=not S.sty_box, help="테이프 = 가장자리가 찌글찌글 움직이는 띠 (줄마다 글자 너비에 맞춰 그림)")
+        b.button("🎞 테이프 자막바로 (황토색 띠 + 진한 갈색 글자)", key="sty_tape_btn", on_click=_tape_style,
+                 args=(lambda f: f"sty_{f}",))
         b.slider("세로 위치 (화면 아래에서 %)", 0.0, 85.0, step=1.0, key="sty_position",
                  help="릴스 하단 버튼·설명에 가리지 않으려면 15~25%를 권장합니다. 50 근처면 화면 가운데.")
         b.slider("좌우 여백 (%)", 0.0, 25.0, step=1.0, key="sty_margin_x")
@@ -2323,6 +2342,9 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
             r1, r2 = s2.columns(2)
             r1.color_picker("박스 색", key=k("st_box_color"), disabled=not S[k("st_box")])
             r2.slider("박스 불투명도", 0.0, 1.0, step=0.05, key=k("st_box_opacity"), disabled=not S[k("st_box")])
+            s2.radio("배경 모양", list(BOX_SHAPES), format_func=BOX_SHAPES.get, key=k("st_box_shape"), horizontal=True,
+                     disabled=not S[k("st_box")])
+            s2.button("🎞 테이프 자막바로", key=k("tape_btn"), on_click=_tape_style, args=(lambda f: k(f"st_{f}"),))
             s2.slider("세로 위치 (화면 아래에서 %)", 0.0, 95.0, step=1.0, key=k("st_position"),
                       help="70~85 = 화면 위쪽, 15~25 = 아래쪽 (릴스 버튼에 안 가리게)")
             s2.slider("좌우 여백 (%)", 0.0, 25.0, step=1.0, key=k("st_margin_x"))

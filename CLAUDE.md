@@ -77,6 +77,7 @@ reelcutter/
 │  ├─ capcut_export.py       # (선택) pycapcut으로 캡컷 초안 생성 — 타임라인 그대로(본편 조각·끼워넣기·덮기·배속·자막 텍스트)
 │  ├─ capcut_import.py       # 캡컷 초안 → 릴스로 되가져오기 (남긴 조각·배속·자막·고정 문구)
 │  ├─ speakers.py            # 화자 나누기(추측): 줄마다 목소리 높이 → 두 무리
+│  ├─ subfx.py               # 자막 꾸밈: 테이프 느낌 자막바(글자 너비를 재서 도형으로)·아래에서 올라오기(낱말마다 move+clip). style.build_ass_layers가 부름
 │  └─ clipstate.py           # 릴스(clip) 상태 규칙 한곳: 컷 방식·엔딩 종류·화자 켜기/끄기·요약·경고 (10장)
 ├─ prompts/
 │  ├─ highlight_ko.md        # 후보 추천 프롬프트 (시스템 프롬프트)

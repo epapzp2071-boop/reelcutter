@@ -21,6 +21,7 @@ class SubtitleStyle:
     box: bool = False                  # 반투명 배경 박스
     box_color: str = "#000000"
     box_opacity: float = 0.6
+    box_shape: str = "rect"            # 배경 모양: rect(네모 박스) | tape(테이프 느낌 — 가장자리가 찌글찌글한 띠, core.subfx)
     position: float = 20.0             # 화면 아래에서 자막 아랫면까지 (% of 높이)
     margin_x: float = 6.0              # 좌우 여백 (% of 너비)
     max_chars: int = 16                # 한 줄 최대 글자 수
@@ -73,7 +74,8 @@ def play_res(aspect: str, src_w: int | None, src_h: int | None):
 
 
 EFFECTS = {"none": "없음", "fade": "서서히 나타나기", "pop": "톡 튀어나오기", "zoom": "크게 들어오기",
-           "blur": "흐릿하게 나타나기"}
+           "blur": "흐릿하게 나타나기", "rise": "아래에서 올라오기 (낱말마다)"}
+BOX_SHAPES = {"rect": "네모 박스", "tape": "테이프 (찌글찌글한 띠)"}
 ALIGNS = {"left": "왼쪽", "center": "가운데", "right": "오른쪽"}
 
 
@@ -94,7 +96,11 @@ def effect_tag(effect: str | None, st: SubtitleStyle | None = None) -> str:
 
 def _style_line(name: str, st: SubtitleStyle, play_w: int, play_h: int) -> str:
     k = play_h / REF_H
-    if st.box:
+    if st.box and st.box_shape == "tape":
+        # 테이프 띠는 도형으로 따로 그린다 (core.subfx) → 글자는 테두리·그림자 없이 띠 위에
+        border, outline, shadow = 1, 0.0, 0
+        outline_c = back_c = ass_color(st.outline_color, 0.0)
+    elif st.box:
         # BorderStyle 3: 테두리 대신 불투명 박스. 박스 색은 OutlineColour, 여백은 Outline 값
         border, outline, shadow = 3, max(4.0, st.size * 0.18) * k, 0
         outline_c = back_c = ass_color(st.box_color, st.box_opacity * st.opacity)
@@ -140,9 +146,13 @@ def build_ass_layers(events, layers: list[dict], play_w: int = 1080, play_h: int
     by_id = {L["id"]: L for L in layers}
     head = _ass_head([_style_line(names[L["id"]], L["style"], play_w, play_h) for L in layers], play_w, play_h)
     body = []
+    from core import subfx                               # 테이프 띠·올라오기 (subfx가 이 모듈을 쓰므로 여기서 불러온다)
     for s, e, t, lid in events:
         L = by_id.get(lid) or by_id["main"]
         text = t if L.get("raw") else ass_text(t)
+        if subfx.needs_fx(L):
+            body += subfx.layer_events(s, e, text, L, names[L["id"]], play_w, play_h)
+            continue
         body.append(f"Dialogue: {L.get('z', 0)},{ass_time(s)},{ass_time(e)},{names[L['id']]},,0,0,0,,"
                     f"{effect_tag(L.get('effect'), L['style'])}{text}")
     return "\n".join(head + body) + "\n"
