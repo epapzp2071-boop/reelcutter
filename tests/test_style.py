@@ -91,3 +91,15 @@ def test_effect_returns_to_stretched_size():
     from core.style import effect_tag
     assert effect_tag("pop", SubtitleStyle(scale_x=150)) == r"{\fscx105\fscy70\t(0,160,\fscx150\fscy100)}"
     assert effect_tag("zoom").startswith(r"{\fscx140\fscy140\t(0,220,\fscx100\fscy100)")
+
+
+def test_style_wiped():
+    """입력칸이 한꺼번에 빈 값(최솟값)이 된 스타일은 저장하지 않는다 (11-19 '1119' 작업에서 실제로 생긴 값)."""
+    from core.style import style_wiped
+    good = SubtitleStyle(font_name="Pretendard Bold", size=90, outline=7.0, position=40.0, max_chars=16).to_dict()
+    wiped = {**good, "font_name": "HYGothic-Extra", "size": 30, "bold": False, "color": "#000000", "outline": 0.0,
+             "position": 0.0, "margin_x": 0.0, "max_chars": 6, "max_lines": 1}
+    assert style_wiped(wiped, good)
+    assert not style_wiped({**good, "size": 60}, good)                       # 보통 수정
+    assert not style_wiped({**good, "color": "#000000", "outline": 0.0}, good)   # 검은 글씨는 고를 수 있다
+    assert not style_wiped(wiped, wiped) and not style_wiped(wiped, {})      # 이미 그런 값이거나 처음이면 막지 않음

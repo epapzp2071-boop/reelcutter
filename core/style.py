@@ -45,6 +45,19 @@ class SubtitleStyle:
         return cls(**{k: v for k, v in (d or {}).items() if k in names})
 
 
+WIPED = {"size": 30, "position": 0.0, "max_lines": 1, "color": "#000000", "outline": 0.0, "margin_x": 0.0, "bold": False}
+
+
+def style_wiped(new: dict, old: dict | None) -> bool:
+    """입력칸이 한꺼번에 '빈 값'(슬라이더 맨 왼쪽·검정·끔)이 된 스타일인지.
+    Streamlit은 다시 그리는 도중에 또 다시 그리면 아래쪽 입력칸 값을 놓칠 수 있고, 그러면 칸들이 최솟값으로 새로 만들어진다
+    (11-19 '1119' 작업에서 크기 30·위치 0·검정·한 줄 6자로 저장된 오류). 사람이 일부러 이렇게 맞출 일은 없다."""
+    hits = sum(str(new.get(f)).upper() == str(v).upper() if isinstance(v, str) else new.get(f) == v for f, v in WIPED.items())
+    was = sum(str((old or {}).get(f)).upper() == str(v).upper() if isinstance(v, str) else (old or {}).get(f) == v
+              for f, v in WIPED.items())
+    return bool(old) and hits >= 6 and was < 4
+
+
 # ── ASS 만들기 ───────────────────────────────────────────────────
 
 def ass_color(hex_rgb: str, opacity: float = 1.0) -> str:

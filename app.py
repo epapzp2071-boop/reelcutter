@@ -28,7 +28,7 @@ from core.project import Project, list_projects
 from core.project import (delete_layer_preset, delete_style_preset, load_default_style, load_layer_presets,
                           load_style_presets, same_file, save_layer_preset,
                           save_default_style, save_style_preset)
-from core.style import ALIGNS, BOX_SHAPES, EFFECTS, SubtitleStyle, list_fonts, read_font_faces
+from core.style import ALIGNS, BOX_SHAPES, EFFECTS, SubtitleStyle, style_wiped, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.capcut_import import cuts_of_keeps, import_draft, keep_markup, list_drafts, replace_subtitles, text_position
@@ -1225,7 +1225,7 @@ def transform_controls(container, key):
 def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
     """자막 스타일 설정 + 한 장면 미리보기. 바뀔 때마다 project.json에 저장."""
     # 다른 단계(페이지)에 다녀오면 Streamlit이 그려지지 않은 위젯 값(sty_*)을 지운다 → 저장된 스타일로 다시 채운다
-    if not S.get("sty_loaded") or any(f"sty_{k}" not in S for k in STYLE_KEYS if k != "font_file"):
+    if S.pop("sty_restore", False) or not S.get("sty_loaded")             or any(f"sty_{k}" not in S for k in STYLE_KEYS if k != "font_file"):
         set_style_state(pj.subtitle_style)
     st.subheader("자막 스타일")
     left, right = st.columns([2, 1])
@@ -1285,6 +1285,11 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
 
     style = current_style()
     if style.to_dict() != pj.subtitle_style:
+        if style_wiped(style.to_dict(), pj.subtitle_style):
+            # 입력칸이 한꺼번에 비어(빠르게 여러 번 다시 그려질 때 Streamlit이 값을 놓침) 최솟값이 된 것 → 저장하지 않고 되살린다
+            S.sty_restore = True
+            flash("style", "warn", "자막 스타일 입력칸이 순간 비어 저장된 스타일로 되돌렸습니다 (바뀐 것 없음).")
+            st.rerun()
         pj.subtitle_style = style.to_dict()
         save()
 
@@ -2317,8 +2322,12 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
                 "whole": L.get("start") is None and L.get("end") is None,
                 "start": float(L.get("start") or 0.0), "end": float(L.get("end") or 3.0),
                 **{f"st_{f}": (float(v) if isinstance(v, float) else v) for f, v in stl.items()}}
+    restore = S.pop(k("restore"), False)                 # 입력칸이 한꺼번에 비었던 경우 저장된 값으로 다시
     for f, v in defaults.items():
-        S.setdefault(k(f), v)
+        if restore:
+            S[k(f)] = v
+        else:
+            S.setdefault(k(f), v)
     S[k("st_size")] = int(min(260, max(30, S[k("st_size")])))   # 슬라이더 범위 밖 값(캡컷에서 가져온 문구 등)은 맞춘다
     if S[k("st_font_name")] not in fmap:
         fmap = {**fmap, S[k("st_font_name")]: {"label": S[k("st_font_name")], "file": stl.get("font_file")}}
@@ -2381,6 +2390,10 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
             whole = S[k("whole")]
             new.update(text=S[k("text")], highlight=S[k("highlight")],
                        start=None if whole else float(S[k("start")]), end=None if whole else float(S[k("end")]))
+        if new != L and style_wiped(new["style"], L.get("style")):
+            S[k("restore")] = True                       # 저장하지 않고 다음 실행에서 저장된 값으로 되살린다
+            flash("ly", "warn", f"'{L.get('name') or '레이어'}' 입력칸이 순간 비어 저장된 모양으로 되돌렸습니다 (바뀐 것 없음).")
+            st.rerun()
         if new != L:
             L.clear()
             L.update(new)
