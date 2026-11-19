@@ -35,6 +35,10 @@ class ExportOptions:
     line_layers: dict = field(default_factory=dict)   # {line_key(원본 시작): 레이어 id} — 없으면 기본 자막
     main_effect: str = "none"      # 기본 자막 효과 (core.style.EFFECTS)
     # 화자별 자막 색 (릴스마다 clip["speakers"]): [{"id", "name", "color"}] — 비어 있으면 안 씀
+    # 화면 크기·위치 (원본 영상에만): 확대 % (100 = 그대로), 위치 -100 ~ +100 (남는 만큼에서 왼쪽·위 ~ 오른쪽·아래)
+    zoom: float = 100.0
+    pan_x: float = 0.0
+    pan_y: float = 0.0
     # 밝기·색 보정 (-50 ~ +50, 0 = 그대로). 원본 영상에만 적용 (끼워넣기·덮기 파일은 그대로), 자막은 영향 없음
     brightness: float = 0.0        # 중간 밝기(감마) — 검은 곳·흰 곳은 덜 바뀌어 뿌옇게 뜨지 않는다
     contrast: float = 0.0
@@ -181,8 +185,29 @@ def clip_subs(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None):
     return [(a, b, t) for a, b, t, lid in clip_events(subs, plan, o, ending) if lid not in text_ids]
 
 
+def frame_crop(o: ExportOptions, nine16: bool) -> str:
+    """원본에서 잘라 쓸 부분 (확대·위치). nine16이면 9:16 크롭까지 한 번에. 끝에 쉼표. 그대로면 ""."""
+    z = max(1.0, float(o.zoom or 100) / 100)
+    px = max(-1.0, min(1.0, float(o.pan_x or 0) / 100))
+    py = max(-1.0, min(1.0, float(o.pan_y or 0) / 100))
+    if nine16:
+        w, h = f"min(iw,ih*9/16)/{z:g}", f"min(ih,iw*16/9)/{z:g}"
+    elif z == 1 and not (px or py):
+        return ""
+    else:
+        w, h = f"iw/{z:g}", f"ih/{z:g}"
+    return f"crop=w='{w}':h='{h}':x='(iw-ow)/2*(1+{px:g})':y='(ih-oh)/2*(1+{py:g})',"
+
+
 def _layout(src: str, dst: str, o: ExportOptions, W: int, H: int, tag: str, main: bool) -> list[str]:
-    """화면 맞추기. 9:16은 크롭/흐림 배경, 원본 비율은 본편=그대로, 추가 영상=가운데 맞춤 + 검은 여백."""
+    """화면 맞추기. 9:16은 크롭/흐림 배경, 원본 비율은 본편=그대로, 추가 영상=가운데 맞춤 + 검은 여백.
+    main(원본 영상)이면 확대·위치(frame_crop)를 먼저 건다."""
+    if main and o.aspect == "9:16" and o.fill != "blur":
+        return [f"{src}{frame_crop(o, True)}scale={W}:{H},setsar=1{dst}"]
+    if main and frame_crop(o, False):
+        src2 = f"[{tag}zc]"
+        out = [f"{src}{frame_crop(o, False).rstrip(',')}{src2}"]
+        return out + _layout(src2, dst, replace(o, zoom=100.0, pan_x=0.0, pan_y=0.0), W, H, tag, main)
     if o.aspect == "9:16" and o.fill == "blur":
         return [f"{src}split[{tag}bg][{tag}fg]",
                 f"[{tag}bg]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=20:2[{tag}bgb]",

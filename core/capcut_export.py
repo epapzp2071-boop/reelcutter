@@ -55,6 +55,16 @@ def _cover_scale(info: dict, W: int, H: int) -> float:
     return cover / contain
 
 
+def _pan(info: dict, W: int, H: int, scale: float, o) -> tuple[float, float]:
+    """확대한 원본의 위치 → 캡컷 이동값 (단위: 화면 너비·높이의 절반, 위가 +).
+    캡컷은 소재를 화면 안에 '맞춤'으로 놓은 뒤 scale만큼 키운다 → 넘치는 만큼 안에서 pan_x·pan_y 비율로 옮긴다."""
+    w, h = _display_size(info)
+    k = min(W / w, H / h) * scale                       # 화면 픽셀 / 원본 픽셀
+    over_x, over_y = max(0.0, w * k - W), max(0.0, h * k - H)
+    px, py = float(o.pan_x or 0) / 100, float(o.pan_y or 0) / 100
+    return round(-px * over_x / W, 4), round(py * over_y / H, 4)
+
+
 def _rgb(hex_color: str):
     h = hex_color.lstrip("#")
     return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
@@ -133,8 +143,13 @@ def export_capcut(src: Path, seg_s: float, seg_e: float, cuts, subs, draft_name:
 
         def add_video(mat, info_, start, tdur, sstart, sdur, speed, vol):
             scale = 1.0 if (o.aspect == "9:16" and o.fill == "blur") else _cover_scale(info_, W, H)
+            tx = ty = 0.0
+            if mat is materials.get(str(src)):            # 원본 영상: 확대·위치 (끼워넣기·엔딩 파일은 그대로)
+                scale *= max(1.0, float(o.zoom or 100) / 100)
+                tx, ty = _pan(info_, W, H, scale, o)
             seg = cc.VideoSegment(mat, cc.Timerange(start, tdur), source_timerange=cc.Timerange(sstart, sdur),
-                                  speed=speed, volume=vol, clip_settings=cc.ClipSettings(scale_x=scale, scale_y=scale))
+                                  speed=speed, volume=vol,
+                                  clip_settings=cc.ClipSettings(scale_x=scale, scale_y=scale, transform_x=tx, transform_y=ty))
             if o.aspect == "9:16" and o.fill == "blur":
                 seg.add_background_filling("blur", 0.375)
             script.add_segment(seg, "본편")

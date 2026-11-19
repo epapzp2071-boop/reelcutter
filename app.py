@@ -441,6 +441,10 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
         for k, v in (entry.get("options") or {}).items():
             if k in OPT_DEFAULTS:
                 S[k] = v
+        if isinstance((entry.get("options") or {}).get("frame"), dict):
+            p.frame = dict(entry["options"]["frame"])
+            for f, v in p.frame.items():
+                S[f"frame_{f}_{p.name}"] = float(v)
         if isinstance((entry.get("options") or {}).get("grade"), dict):
             p.grade = dict(entry["options"]["grade"])
             for f, v in p.grade.items():                 # 입력칸 값도 직접 (프로젝트마다 키가 다름)
@@ -1290,8 +1294,9 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
                                key=f"sty_sample_{seg_s}_{seg_e}", help="`|` 줄바꿈")
         t = (first[0] + first[1]) / 2 if first else seg_s + 0.5
         o = ExportOptions(aspect=aspect, fill=fill, style=style, width=540, height=960,   # 작게 보여주므로 절반 해상도
-                          hdr_tonemap=S.get("opt_hdr", "mobius"), **(pj.grade or {}))
-        key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict(), o.hdr_tonemap, pj.grade],
+                          hdr_tonemap=S.get("opt_hdr", "mobius"), **(pj.grade or {}), **(pj.frame or {}))
+        key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict(), o.hdr_tonemap, pj.grade,
+                                      pj.frame],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
@@ -1401,7 +1406,7 @@ def subtitle_frames(s: float, e: float, text: str, opts: ExportOptions) -> list[
         t = round((c.start + c.end) / 2, 2)
         key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
                                       lid, o.layers, o.main_effect, layer["style"].color if layer else None,
-                                      o.brightness, o.contrast, o.saturation],
+                                      o.brightness, o.contrast, o.saturation, o.zoom, o.pan_x, o.pan_y],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
@@ -2093,11 +2098,12 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, opts: ExportOptions, seg_s
 
     with right:
         o = ExportOptions(aspect=opts.aspect, fill=opts.fill, hdr_tonemap=opts.hdr_tonemap, brightness=opts.brightness,
-                          contrast=opts.contrast, saturation=opts.saturation)
+                          contrast=opts.contrast, saturation=opts.saturation, zoom=opts.zoom, pan_x=opts.pan_x,
+                          pan_y=opts.pan_y)
         o_prev = replace(o, width=540, height=960)            # 미리보기는 절반 해상도, 저장은 원래 크기
         src_t = plan.orig_of_view(new.t)
         key = hashlib.md5(json.dumps([pj.source_video, src_t, new.to_dict(), o.aspect, o.fill, o.hdr_tonemap,
-                                      o.brightness, o.contrast, o.saturation],
+                                      o.brightness, o.contrast, o.saturation, o.zoom, o.pan_x, o.pan_y],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "thumb_preview" / f"{key}.jpg"
         ok = source == "frame" or (image and Path(image).is_file())
@@ -2289,7 +2295,7 @@ def layer_frame(o: ExportOptions, lid: str, sample: str, t: float) -> Path | Non
     """레이어 미리보기 한 장 (고정 문구 포함 최종 화면 구성)."""
     o = replace(o, width=540, height=960)
     key = hashlib.md5(json.dumps([pj.source_video, t, sample, lid, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
-                                  o.layers, o.main_effect, o.brightness, o.contrast, o.saturation],
+                                  o.layers, o.main_effect, o.brightness, o.contrast, o.saturation, o.zoom, o.pan_x, o.pan_y],
                                  ensure_ascii=False).encode()).hexdigest()[:12]
     png = pj.cache_dir / "style_preview" / f"ly_{key}.png"
     if not png.exists():
@@ -2484,6 +2490,57 @@ def hdr_sibling() -> Path | None:
     return Path(S[key]) if S.get(key) else None
 
 
+# ── 화면 크기·위치 (원본마다, project.frame) ───────────────────────────
+
+FRAME_DEFAULTS = {"zoom": 100.0, "pan_x": 0.0, "pan_y": 0.0}
+
+
+def _frame_key(f: str) -> str:
+    return f"frame_{f}_{pj.name}"
+
+
+def _frame_changed():
+    project().frame = {f: float(S.get(_frame_key(f), v)) for f, v in FRAME_DEFAULTS.items()}
+    save()
+    S.pop("preview", None)
+
+
+def _frame_set(values: dict):
+    for f, v in FRAME_DEFAULTS.items():                  # 입력칸 값을 직접 넣는다
+        S[_frame_key(f)] = float(values.get(f, v))
+    _frame_changed()
+
+
+def frame_panel(seg_s: float, seg_e: float, aspect: str, fill: str, hdr_mode: str) -> dict:
+    """🔍 화면 크기·위치: 원본을 확대하고 보여줄 곳을 옮긴다 (원본 영상에만, 자막·끼워넣은 파일은 그대로)."""
+    for f, v in FRAME_DEFAULTS.items():
+        S.setdefault(_frame_key(f), float((pj.frame or {}).get(f, v)))
+    vals = {f: float(S[_frame_key(f)]) for f in FRAME_DEFAULTS}
+    changed = vals != FRAME_DEFAULTS
+    label = f" — 확대 {vals['zoom']:g}%" + (" · 위치 옮김" if vals["pan_x"] or vals["pan_y"] else "") if changed else ""
+    with st.expander("🔍 화면 크기·위치" + label, expanded=changed):
+        st.caption("원본 영상을 확대하고, 남는 부분 안에서 보여줄 곳을 옮깁니다 (사람을 크게 보이게 할 때). 이 영상의 모든 릴스에 같이 쓰이고 "
+                   "미리보기·썸네일·내보내기·캡컷 프로젝트에 모두 반영됩니다. 확대할수록 화질은 조금 떨어집니다 (4K 원본은 150%까지 무난).")
+        left, right = st.columns([2, 1])
+        left.slider("확대 (%)", 100.0, 250.0, step=1.0, key=_frame_key("zoom"), on_change=_frame_changed)
+        left.slider("좌우 위치 (← 왼쪽 · 오른쪽 →)", -100.0, 100.0, step=1.0, key=_frame_key("pan_x"), on_change=_frame_changed,
+                    help="확대하거나 가로 영상을 9:16으로 자를 때 남는 부분 안에서 움직입니다. 0 = 가운데.")
+        left.slider("위아래 위치 (↑ 위 · 아래 ↓)", -100.0, 100.0, step=1.0, key=_frame_key("pan_y"), on_change=_frame_changed)
+        left.button("처음대로 (확대 없음)", key="frame_reset", disabled=not changed, on_click=_frame_set, args=({},))
+        t = round(seg_s + min(3.0, (seg_e - seg_s) / 2), 2)
+        o = ExportOptions(aspect=aspect, fill=fill, hdr_tonemap=hdr_mode, width=540, height=960, **(pj.grade or {}), **vals)
+        key = hashlib.md5(json.dumps([pj.source_video, t, aspect, fill, hdr_mode, pj.grade, vals]).encode()).hexdigest()[:12]
+        png = pj.cache_dir / "style_preview" / f"frame_{key}.png"
+        try:
+            if not png.exists():
+                with st.spinner("화면 그리는 중…"):
+                    render_style_frame(Path(pj.source_video), t, "", png, o, with_texts=False)
+            right.image(str(png), caption=f"릴스 화면 ({short_time(t)})", width="stretch")
+        except FFmpegError as err:
+            show_ffmpeg_error(err)
+    return vals
+
+
 def grade_panel(seg_s: float, seg_e: float) -> dict:
     """🎨 밝기·색 보정. 원본 영상에만 걸리고 자막·끼워넣기 파일은 그대로. 값은 이 원본(프로젝트)에 저장."""
     sib = hdr_sibling()
@@ -2583,7 +2640,9 @@ def page_edit():
         hdr_mode = o4.radio("HDR 원본 색 변환", ["mobius", "hable"], help="휴대폰 HDR 영상을 일반 화면용으로 바꿉니다.",
                             format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get, key="opt_hdr")
     opt_state = {k: S.get(k, v) for k, v in OPT_DEFAULTS.items()}
+    frame = frame_panel(seg_s, seg_e, aspect, fill, hdr_mode)
     grade = grade_panel(seg_s, seg_e)
+    opt_state["frame"] = frame
     opt_state["grade"] = grade                          # 제작 기록에도 남겨 '기록 당시 설정으로 열기'로 되살린다
 
     subs_t = active_subs()
@@ -2591,7 +2650,7 @@ def page_edit():
     style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
     base_opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
                               hdr_tonemap=hdr_mode, speed=plan.speed, main_effect=clip.get("main_effect", "none"),
-                              **grade)
+                              **grade, **frame)
     layers_panel(sel, clip, base_opts, seg_s, seg_e, in_seg)
     opts = replace(base_opts, layers=clip.get("layers") or [], main_effect=clip.get("main_effect", "none"),
                    line_layers=clip.get("line_layers") or {}, speakers=clip.get("speakers") or [],
@@ -2610,7 +2669,7 @@ def page_edit():
 
     # 미리보기
     st.subheader("미리보기")
-    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode, grade,
+    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode, grade, frame,
                           clip.get("inserts"), clip.get("overlays"), clip.get("ending"),
                           clip.get("layers"), clip.get("line_layers"), clip.get("main_effect"),
                           clip.get("speakers"), clip.get("line_speakers")], ensure_ascii=False)

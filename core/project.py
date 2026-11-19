@@ -38,6 +38,7 @@ class Project:
     subtitle_edits: dict = field(default_factory=dict)  # (예전 형식) {자막 번호: 수정 문구} → subtitles_edited로 옮김
     subtitles_edited: list | None = None                # 수정한 전체 자막 [[s, e, text]] (원본 기준). None이면 SRT 그대로
     subtitle_style: dict = field(default_factory=dict)  # core.style.SubtitleStyle
+    frame: dict = field(default_factory=dict)          # 화면 크기·위치 {"zoom", "pan_x", "pan_y"} (원본마다)
     grade: dict = field(default_factory=dict)          # 밝기·색 보정 {"brightness", "contrast", "saturation"} (원본마다)
     source_size: int = 0                                # 원본 파일 크기 (다른 위치·다른 PC에서 같은 원본인지 확인)
     name: str = ""
