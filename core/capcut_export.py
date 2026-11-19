@@ -12,7 +12,7 @@ from pathlib import Path
 
 from core import ffmpeg_utils
 from core.compose import Ending, Insert, Overlay, Plan, is_image
-from core.export import ExportOptions, clip_events, layer_list, output_size, to_sdr
+from core.export import ExportOptions, clip_events, layer_list, output_size, source_look, to_sdr
 from core.style import plain_markup
 
 SEC = 1_000_000                       # 캡컷 시간 단위: 마이크로초 (원칙 5)
@@ -185,7 +185,7 @@ def export_capcut(src: Path, seg_s: float, seg_e: float, cuts, subs, draft_name:
                 path, s_in, vol = str(draft_dir / name / "ending_frame.png"), 0, 0.0
                 last = (plan.keeps[-1][1] if plan.keeps else plan.seg_e) - 0.1
                 ffmpeg_utils.run([ffmpeg_utils.ffmpeg_exe(), "-y", "-v", "error", "-ss", f"{max(0.0, last):.3f}",
-                                  "-i", str(src), *(["-vf", to_sdr(info, o).rstrip(",")] if to_sdr(info, o) else []),
+                                  "-i", str(src), *(["-vf", source_look(info, o).rstrip(",")] if source_look(info, o) else []),
                                   "-frames:v", "1", path])
             cursor = add_video(material(path), infos[path], cursor, L, s_in, L, 1.0, vol)
 

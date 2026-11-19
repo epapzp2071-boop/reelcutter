@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from core import ffmpeg_utils
-from core.export import ExportOptions, _layout, _prepare_subs, media_info_any, output_size, to_sdr
+from core.export import ExportOptions, _layout, _prepare_subs, media_info_any, output_size, source_look, to_sdr
 from core.style import MARK, SubtitleStyle, ass_bgr, build_ass, play_res, title_markup  # noqa: F401 (다른 모듈이 여기서 가져다 씀)
 
 
@@ -67,7 +67,7 @@ def render_thumbnail(out: Path, th: Thumbnail, o: ExportOptions | None = None, s
             (work / subs_file).write_text(build_ass([(0.0, 10.0, title_markup(text, style, th.highlight))],
                                                     style, pw, ph, raw=True), encoding="utf-8")
         parts = _layout("[0:v]", "[lay]", o, W, H, "m", main=th.source != "image")
-        chain = to_sdr(info, o) + "null"
+        chain = (to_sdr(info, o) if th.source == "image" else source_look(info, o)) + "null"   # 사진은 보정 안 함
         if th.darken > 0:
             chain += f",drawbox=x=0:y=0:w=iw:h=ih:color=black@{min(0.9, th.darken):.2f}:t=fill"
         if subs_file:

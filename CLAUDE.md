@@ -445,6 +445,7 @@ class ManualProvider:
 | 엔딩 | `off` / `over` / `continue` / `fast` / `freeze` / `file` | `core.clipstate.ending_kind`, `core.compose.Ending` | `enabled`가 꺼져 있으면 나머지 값이 있어도 `off`. `fast`는 `src_in`(원본 기준)·`ff_speed`를 씀 |
 | 화자별 색 | 켜짐 / 꺼짐(보관) | `core.clipstate.set_speakers` | 끄면 `speakers` → `speakers_saved`로 옮겨 이름·색 보관, `line_speakers`는 그대로 |
 | 자막 줄 모양 | 레이어 > 화자 색 > 기본 | `core.export.line_layer_id` | 줄 키는 `line_key(원본 시작 시간)`. 자막 시간을 바꾸면 `LINE_MAPS`(line_layers·line_speakers)를 함께 옮긴다 (`_move_line_layer`, `_carry_line_maps`) |
+| 밝기·색 보정 | `project.grade` {brightness, contrast, saturation} | `core.export.source_look`(HDR 변환 + `grade_filter`) | 원본 영상(본편·원본에서 가져오는 엔딩·썸네일·미리보기)에만. 입력칸 키는 `grade_<필드>_<프로젝트>` — 값을 바꿀 땐 `_grade_set`으로 직접 넣는다 |
 | 자막 원천 | SRT 그대로 / 고친 자막 | `Project.subtitles`, `set_subtitles` | `subtitles_edited`가 None이면 SRT. 고친 뒤에는 원래 SRT(`srt_subs()`)와 비교해 '지운 말'을 찾는다 |
 
 `clipstate.summary(clip)`는 화면 맨 위 **이 릴스 상태** 줄과 제작 기록 요약에, `clipstate.problems(clip, duration)`은 "설정했지만 영상에 안 들어가는 것" 경고에 쓴다. 새 상태를 추가하면 이 두 함수와 `tests/test_clipstate.py`에 넣는다.

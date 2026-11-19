@@ -35,6 +35,10 @@ class ExportOptions:
     line_layers: dict = field(default_factory=dict)   # {line_key(원본 시작): 레이어 id} — 없으면 기본 자막
     main_effect: str = "none"      # 기본 자막 효과 (core.style.EFFECTS)
     # 화자별 자막 색 (릴스마다 clip["speakers"]): [{"id", "name", "color"}] — 비어 있으면 안 씀
+    # 밝기·색 보정 (-50 ~ +50, 0 = 그대로). 원본 영상에만 적용 (끼워넣기·덮기 파일은 그대로), 자막은 영향 없음
+    brightness: float = 0.0        # 중간 밝기(감마) — 검은 곳·흰 곳은 덜 바뀌어 뿌옇게 뜨지 않는다
+    contrast: float = 0.0
+    saturation: float = 0.0
     speakers: list = field(default_factory=list)
     line_speakers: dict = field(default_factory=dict)  # {line_key(원본 시작): 화자 id} — 없으면 첫 화자
 
@@ -66,6 +70,20 @@ def atempo_chain(speed: float) -> str:
         s /= 0.5
     parts.append(f"atempo={s:.6g}")
     return ",".join(parts)
+
+
+def grade_filter(o: ExportOptions) -> str:
+    """밝기·대비·채도 보정 필터 (끝에 쉼표). 보정이 없으면 ""."""
+    b, c, s = float(o.brightness or 0), float(o.contrast or 0), float(o.saturation or 0)
+    if not (b or c or s):
+        return ""
+    return (f"format=yuv420p,eq=gamma={2 ** (b / 50):.4f}:contrast={1 + c / 100:.3f}"
+            f":saturation={max(0.0, 1 + s / 100):.3f},")
+
+
+def source_look(info: dict, o: ExportOptions) -> str:
+    """원본 영상에 거는 색: HDR→SDR 변환 + 밝기·색 보정 (끝에 쉼표)."""
+    return to_sdr(info, o) + grade_filter(o)
 
 
 def preview_options(base: ExportOptions | None = None) -> ExportOptions:
@@ -189,7 +207,7 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
 
     def norm_for(i: dict) -> str:                       # 화면 크기 맞춘 뒤: (HDR→SDR) + fps + 8비트
         return f"{to_sdr(i, o)}fps={fps:g},format=yuv420p"
-    norm = norm_for(info)
+    norm = f"{source_look(info, o)}fps={fps:g},format=yuv420p"     # 원본만 밝기·색 보정
     inputs, parts = [], []
     mains = [p for p in plan.pieces if p.kind == "main"]
 
@@ -290,7 +308,7 @@ def build_graph(plan: Plan, o: ExportOptions, info: dict, ins_info: list[dict], 
             fast = f"/{max(1.0, float(ending.ff_speed)):.6g}" if pic == "fast" else ""
             parts.append(f"[{ii}:v]{first}setpts=(PTS-STARTPTS){fast}[env]")
             parts += _layout("[env]", "[enl]", o, W, H, "e", main=pic != "file")
-            parts.append(f"[enl]{norm_for(ei)},tpad=stop_mode=clone:stop_duration={L:.3f},"
+            parts.append(f"[enl]{norm if ei is info else norm_for(ei)},tpad=stop_mode=clone:stop_duration={L:.3f},"
                          f"trim=end={L:.3f},setpts=PTS-STARTPTS[ev]")
             if pic != "freeze" and ei.get("has_audio") and bg > 0 and not (pic == "file" and is_image(ending.file)):
                 tempo_ = f"{atempo_chain(max(1.0, float(ending.ff_speed)))}," if pic == "fast" else ""
@@ -341,6 +359,33 @@ def _prepare_subs(work: Path, events, o: ExportOptions, info: dict):
     for i, ff in enumerate(fonts):                       # libass는 파일 이름이 아니라 폰트 안의 이름으로 찾는다
         shutil.copyfile(ff, work / FONT_DIR / (f"font{i}" + Path(ff).suffix.lower()))
     return SUB_FILE, FONT_DIR
+
+
+def measure_brightness(src: Path, times, o: ExportOptions | None = None, ffmpeg: str | None = None) -> float | None:
+    """원본 몇 장면의 평균 밝기 (0~255, HDR이면 변환한 뒤, 보정은 빼고). 읽지 못하면 None."""
+    import re
+    o = replace(o or ExportOptions(), brightness=0.0, contrast=0.0, saturation=0.0)
+    info = ffmpeg_utils.media_info(Path(src))
+    vals = []
+    for t in times:
+        r = subprocess.run([ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-hide_banner", "-ss", f"{max(0.0, t):.3f}", "-i", str(src),
+                            "-frames:v", "1", "-vf", f"{to_sdr(info, o)}scale=-2:360,format=yuv420p,signalstats,metadata=print",
+                            "-f", "null", "-"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        m = re.search(r"lavfi\.signalstats\.YAVG=([\d.]+)", r.stderr)
+        if m:
+            vals.append(float(m.group(1)))
+    return sum(vals) / len(vals) if vals else None
+
+
+AUTO_TARGET = 125.0            # 자동 밝기 목표 (휴대폰 HDR 원본을 변환했을 때 실내 장면 평균이 대략 120~140)
+
+
+def auto_brightness(yavg: float, target: float = AUTO_TARGET) -> float:
+    """평균 밝기 → 목표에 맞추는 '밝기' 값 (-50~50). eq 감마: 출력 = 입력^(1/감마), 감마 = 2^(값/50)."""
+    import math
+    x, y = min(0.98, max(0.02, yavg / 255)), min(0.98, max(0.02, target / 255))
+    gamma = math.log(x) / math.log(y)
+    return round(max(-50.0, min(50.0, 50 * math.log2(gamma))))
 
 
 def media_info_any(path) -> dict:
@@ -445,7 +490,7 @@ def render_style_frame(src: Path, t: float, text: str, out_png: Path, o: ExportO
         subs_file, fonts_dir = _prepare_subs(work, events, o, info)
         parts = _layout("[0:v]", "[lay]", o, W, H, "m", main=True)
         sub = f"subtitles={subs_file}" + (f":fontsdir={fonts_dir}" if fonts_dir else "") if subs_file else "null"
-        parts.append(f"[lay]{to_sdr(info, o)}{sub}[vout]")          # 미리보기도 최종 영상과 같은 색
+        parts.append(f"[lay]{source_look(info, o)}{sub}[vout]")          # 미리보기도 최종 영상과 같은 색
         ffmpeg_utils.run([ffmpeg or ffmpeg_utils.ffmpeg_exe(), "-y", "-hide_banner", "-ss", f"{t:.3f}",
                           "-i", str(src), "-filter_complex", ";".join(parts), "-map", "[vout]", "-frames:v", "1",
                           str(work / "frame.png")], cwd=work)

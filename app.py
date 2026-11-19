@@ -20,7 +20,8 @@ from dotenv import load_dotenv
 
 from core import cache, clipstate, ffmpeg_utils, highlights, history, paths, speakers, sub_edit, sync, tempo, waveform
 from core.clipstate import CutMode
-from core.export import ExportOptions, audio_clip, export_clip, preview_options, render_style_frame
+from core.export import (AUTO_TARGET, ExportOptions, audio_clip, auto_brightness, export_clip, measure_brightness,
+                         preview_options, render_style_frame)
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project, list_projects
@@ -440,6 +441,10 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
         for k, v in (entry.get("options") or {}).items():
             if k in OPT_DEFAULTS:
                 S[k] = v
+        if isinstance((entry.get("options") or {}).get("grade"), dict):
+            p.grade = dict(entry["options"]["grade"])
+            for f, v in p.grade.items():                 # 입력칸 값도 직접 (프로젝트마다 키가 다름)
+                S[f"grade_{f}_{p.name}"] = float(v)
         p.save()
     elif _current_clip({"highlights": p.highlights, "custom_clip": p.custom_clip}, cid) is None:
         S.hist_msg = ("error", "이 릴스는 지금 프로젝트에 없습니다 (추천을 다시 받아 바뀌었을 수 있음). "
@@ -1284,8 +1289,9 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         sample = st.text_input("미리보기 문구", first[2] if first else "자막 미리보기 문구입니다",
                                key=f"sty_sample_{seg_s}_{seg_e}", help="`|` 줄바꿈")
         t = (first[0] + first[1]) / 2 if first else seg_s + 0.5
-        o = ExportOptions(aspect=aspect, fill=fill, style=style, width=540, height=960)   # 작게 보여주므로 절반 해상도
-        key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict()],
+        o = ExportOptions(aspect=aspect, fill=fill, style=style, width=540, height=960,   # 작게 보여주므로 절반 해상도
+                          hdr_tonemap=S.get("opt_hdr", "mobius"), **(pj.grade or {}))
+        key = hashlib.md5(json.dumps([pj.source_video, t, sample, aspect, fill, style.to_dict(), o.hdr_tonemap, pj.grade],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
@@ -1394,7 +1400,8 @@ def subtitle_frames(s: float, e: float, text: str, opts: ExportOptions) -> list[
     for c in split_for_reels([(s, e, text)], style.max_chars, style.max_lines):
         t = round((c.start + c.end) / 2, 2)
         key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
-                                      lid, o.layers, o.main_effect, layer["style"].color if layer else None],
+                                      lid, o.layers, o.main_effect, layer["style"].color if layer else None,
+                                      o.brightness, o.contrast, o.saturation],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
@@ -2085,10 +2092,12 @@ def thumbnail_panel(clip: dict, plan: Plan, sel: str, opts: ExportOptions, seg_s
         save()
 
     with right:
-        o = ExportOptions(aspect=opts.aspect, fill=opts.fill, hdr_tonemap=opts.hdr_tonemap)
+        o = ExportOptions(aspect=opts.aspect, fill=opts.fill, hdr_tonemap=opts.hdr_tonemap, brightness=opts.brightness,
+                          contrast=opts.contrast, saturation=opts.saturation)
         o_prev = replace(o, width=540, height=960)            # 미리보기는 절반 해상도, 저장은 원래 크기
         src_t = plan.orig_of_view(new.t)
-        key = hashlib.md5(json.dumps([pj.source_video, src_t, new.to_dict(), o.aspect, o.fill],
+        key = hashlib.md5(json.dumps([pj.source_video, src_t, new.to_dict(), o.aspect, o.fill, o.hdr_tonemap,
+                                      o.brightness, o.contrast, o.saturation],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "thumb_preview" / f"{key}.jpg"
         ok = source == "frame" or (image and Path(image).is_file())
@@ -2280,7 +2289,8 @@ def layer_frame(o: ExportOptions, lid: str, sample: str, t: float) -> Path | Non
     """레이어 미리보기 한 장 (고정 문구 포함 최종 화면 구성)."""
     o = replace(o, width=540, height=960)
     key = hashlib.md5(json.dumps([pj.source_video, t, sample, lid, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
-                                  o.layers, o.main_effect], ensure_ascii=False).encode()).hexdigest()[:12]
+                                  o.layers, o.main_effect, o.brightness, o.contrast, o.saturation],
+                                 ensure_ascii=False).encode()).hexdigest()[:12]
     png = pj.cache_dir / "style_preview" / f"ly_{key}.png"
     if not png.exists():
         try:
@@ -2422,6 +2432,88 @@ def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: fl
         layer_editor(sel, clip, L, o, fmap, sample, t)
 
 
+# ── 밝기·색 보정 (원본마다, project.grade) ─────────────────────────────
+
+GRADE_FIELDS = {"brightness": "밝기", "contrast": "대비", "saturation": "채도"}
+
+
+def _grade_key(f: str) -> str:
+    return f"grade_{f}_{pj.name}"                        # 프로젝트마다 따로 (다른 영상으로 바꾸면 그 값으로)
+
+
+def _grade_changed():
+    project().grade = {f: float(S.get(_grade_key(f), 0.0)) for f in GRADE_FIELDS}
+    save()
+    S.pop("preview", None)
+
+
+def _grade_set(values: dict, msg: str | None = None):
+    for f in GRADE_FIELDS:                               # 입력칸 값을 직접 넣는다 (키를 지우면 브라우저의 옛 값이 덮어씀)
+        S[_grade_key(f)] = float(values.get(f, 0.0))
+    _grade_changed()
+    if msg:
+        flash("grade", "ok", msg)
+
+
+def _grade_auto(seg_s: float, seg_e: float, hdr_mode: str):
+    times = [seg_s + (seg_e - seg_s) * q for q in (0.15, 0.4, 0.65, 0.9)]
+    y = measure_brightness(Path(pj.source_video), times, ExportOptions(hdr_tonemap=hdr_mode))
+    if y is None:
+        flash("grade", "error", "장면 밝기를 재지 못했습니다.")
+        return
+    v = auto_brightness(y)
+    cur = {f: float(S.get(_grade_key(f), 0.0)) for f in GRADE_FIELDS}
+    _grade_set({**cur, "brightness": v}, f"이 구간 평균 밝기 {y:.0f} → 목표 {AUTO_TARGET:.0f}에 맞춰 밝기를 {v:+.0f}로 했습니다. "
+                                        "미리보기로 확인하세요.")
+
+
+def hdr_sibling() -> Path | None:
+    """지금 원본이 일반(SDR) 영상인데, 같은 폴더에 길이가 같은 HDR 원본이 있으면 그 파일 (변환된 사본을 불러온 경우)."""
+    key = f"hdr_sibling_{pj.name}"
+    if key not in S:
+        S[key] = None
+        src = Path(pj.source_video)
+        if not ffmpeg_utils.is_hdr(S.info) and src.parent.is_dir():
+            for f in sorted(src.parent.iterdir())[:40]:
+                if f == src or f.suffix.lower() not in (".mp4", ".mov", ".mkv", ".m4v"):
+                    continue
+                i = media_info_safe(str(f))
+                if i and ffmpeg_utils.is_hdr(i) and abs((i.get("duration") or 0) - duration) < 1.0:
+                    S[key] = str(f)
+                    break
+    return Path(S[key]) if S.get(key) else None
+
+
+def grade_panel(seg_s: float, seg_e: float) -> dict:
+    """🎨 밝기·색 보정. 원본 영상에만 걸리고 자막·끼워넣기 파일은 그대로. 값은 이 원본(프로젝트)에 저장."""
+    sib = hdr_sibling()
+    if sib:
+        st.warning(f"⚠️ 지금 영상(`{Path(pj.source_video).name}`)은 HDR이 아닌 **변환된 사본**으로 보입니다. 같은 폴더의 "
+                   f"**`{sib.name}`**가 같은 길이의 휴대폰 HDR 원본입니다 — 그 파일을 불러오면 HDR 색 변환이 적용돼 더 밝고 선명하게 "
+                   "나옵니다. (자막·컷은 원본 기준이라 길이가 같으면 그대로 쓸 수 있습니다.) 사본을 계속 쓰려면 아래 🎨에서 밝기를 올리세요.")
+    for f in GRADE_FIELDS:
+        S.setdefault(_grade_key(f), float((pj.grade or {}).get(f, 0.0)))
+    vals = {f: float(S[_grade_key(f)]) for f in GRADE_FIELDS}
+    changed = [f"{GRADE_FIELDS[f]} {v:+.0f}" for f, v in vals.items() if v]
+    with st.expander("🎨 밝기·색 보정" + (f" — {', '.join(changed)}" if changed else ""), expanded=bool(changed or sib)):
+        st.caption("원본 영상에만 적용됩니다 (자막·끼워넣은 파일은 그대로). 이 영상의 모든 릴스에 같이 쓰이고, "
+                   "미리보기·자막 모양 미리보기·썸네일·내보내기에 모두 반영됩니다. 캡컷 프로젝트에는 들어가지 않습니다.")
+        g1, g2, g3 = st.columns(3)
+        g1.slider("밝기", -50.0, 50.0, step=1.0, key=_grade_key("brightness"), on_change=_grade_changed,
+                  help="중간 밝기를 올리고 내립니다. 검은 곳·흰 곳은 덜 바뀌어 화면이 뿌옇게 뜨지 않습니다.")
+        g2.slider("대비", -50.0, 50.0, step=1.0, key=_grade_key("contrast"), on_change=_grade_changed)
+        g3.slider("채도", -50.0, 50.0, step=1.0, key=_grade_key("saturation"), on_change=_grade_changed,
+                  help="+ = 색이 진하게, - = 흐리게")
+        b1, b2 = st.columns(2)
+        b1.button("✨ 밝기 자동으로 맞추기", key="grade_auto", width="stretch", on_click=_grade_auto,
+                  args=(seg_s, seg_e, S.get("opt_hdr", "mobius")),
+                  help=f"이 구간 몇 장면의 평균 밝기를 재서 목표({AUTO_TARGET:.0f})에 맞춥니다.")
+        b2.button("보정 없애기", key="grade_reset", width="stretch", disabled=not changed,
+                  on_click=_grade_set, args=({}, "밝기·색 보정을 없앴습니다."))
+        show_flash("grade")
+    return vals
+
+
 def clip_status(sel: str, clip: dict):
     """이 릴스가 지금 어떤 상태인지 한 줄로 (컷 방식·배속·화자·엔딩…), 뜻대로 안 나올 설정은 경고로. 되돌리기도 여기서."""
     bits = clipstate.summary(clip, bool(pj.cuts), with_cut=True)
@@ -2491,12 +2583,15 @@ def page_edit():
         hdr_mode = o4.radio("HDR 원본 색 변환", ["mobius", "hable"], help="휴대폰 HDR 영상을 일반 화면용으로 바꿉니다.",
                             format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get, key="opt_hdr")
     opt_state = {k: S.get(k, v) for k, v in OPT_DEFAULTS.items()}
+    grade = grade_panel(seg_s, seg_e)
+    opt_state["grade"] = grade                          # 제작 기록에도 남겨 '기록 당시 설정으로 열기'로 되살린다
 
     subs_t = active_subs()
     in_seg = [x for x in subs_t if x[1] > seg_s and x[0] < seg_e]
     style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
     base_opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
-                              hdr_tonemap=hdr_mode, speed=plan.speed, main_effect=clip.get("main_effect", "none"))
+                              hdr_tonemap=hdr_mode, speed=plan.speed, main_effect=clip.get("main_effect", "none"),
+                              **grade)
     layers_panel(sel, clip, base_opts, seg_s, seg_e, in_seg)
     opts = replace(base_opts, layers=clip.get("layers") or [], main_effect=clip.get("main_effect", "none"),
                    line_layers=clip.get("line_layers") or {}, speakers=clip.get("speakers") or [],
@@ -2515,7 +2610,7 @@ def page_edit():
 
     # 미리보기
     st.subheader("미리보기")
-    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode,
+    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode, grade,
                           clip.get("inserts"), clip.get("overlays"), clip.get("ending"),
                           clip.get("layers"), clip.get("line_layers"), clip.get("main_effect"),
                           clip.get("speakers"), clip.get("line_speakers")], ensure_ascii=False)
