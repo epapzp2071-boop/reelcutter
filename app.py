@@ -443,12 +443,8 @@ def open_from_history(project_dir: str, entry: dict, restore: bool):
                 S[k] = v
         if isinstance((entry.get("options") or {}).get("frame"), dict):
             p.frame = dict(entry["options"]["frame"])
-            for f, v in p.frame.items():
-                S[f"frame_{f}_{p.name}"] = float(v)
         if isinstance((entry.get("options") or {}).get("grade"), dict):
             p.grade = dict(entry["options"]["grade"])
-            for f, v in p.grade.items():                 # 입력칸 값도 직접 (프로젝트마다 키가 다름)
-                S[f"grade_{f}_{p.name}"] = float(v)
         p.save()
     elif _current_clip({"highlights": p.highlights, "custom_clip": p.custom_clip}, cid) is None:
         S.hist_msg = ("error", "이 릴스는 지금 프로젝트에 없습니다 (추천을 다시 받아 바뀌었을 수 있음). "
@@ -2454,36 +2450,54 @@ def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: fl
 # ── 밝기·색 보정 (원본마다, project.grade) ─────────────────────────────
 
 GRADE_FIELDS = {"brightness": "밝기", "contrast": "대비", "saturation": "채도"}
+FRAME_DEFAULTS = {"zoom": 100.0, "pan_x": 0.0, "pan_y": 0.0}
+
+# 밝기·화면 슬라이더는 Streamlit 입력칸 상태(key)에 기대지 않고, 저장된 값(project.grade·frame)을 매번 value로 넘겨 그린다.
+# key를 쓰면 다시 그리는 도중 브라우저가 칸을 놓쳤을 때 칸이 최솟값(-50·-100)으로 새로 만들어지고, 그 값이 저장됐다
+# (11-20 '인사 열심히 했다가 혼난 친구'가 밝기·대비·채도 -50, 위치 -100으로 까맣게 나온 오류). value로 그리면 놓쳐도 저장값으로 돌아온다.
 
 
-def _grade_key(f: str) -> str:
-    return f"grade_{f}_{pj.name}"                        # 프로젝트마다 따로 (다른 영상으로 바꾸면 그 값으로)
+def saved_grade() -> dict:
+    return {f: float((pj.grade or {}).get(f, 0.0)) for f in GRADE_FIELDS}
 
 
-def _grade_changed():
-    project().grade = {f: float(S.get(_grade_key(f), 0.0)) for f in GRADE_FIELDS}
+def saved_frame() -> dict:
+    return {f: float((pj.frame or {}).get(f, v)) for f, v in FRAME_DEFAULTS.items()}
+
+
+def _save_look(grade: dict | None = None, frame: dict | None = None):
+    p = project()
+    if grade is not None:
+        p.grade = {f: float(grade.get(f, 0.0)) for f in GRADE_FIELDS}
+    if frame is not None:
+        p.frame = {f: float(frame.get(f, v)) for f, v in FRAME_DEFAULTS.items()}
     save()
     S.pop("preview", None)
 
 
 def _grade_set(values: dict, msg: str | None = None):
-    for f in GRADE_FIELDS:                               # 입력칸 값을 직접 넣는다 (키를 지우면 브라우저의 옛 값이 덮어씀)
-        S[_grade_key(f)] = float(values.get(f, 0.0))
-    _grade_changed()
+    _save_look(grade=values)
     if msg:
         flash("grade", "ok", msg)
 
 
 def _grade_auto(seg_s: float, seg_e: float, hdr_mode: str):
     times = [seg_s + (seg_e - seg_s) * q for q in (0.15, 0.4, 0.65, 0.9)]
-    y = measure_brightness(Path(pj.source_video), times, ExportOptions(hdr_tonemap=hdr_mode))
+    y = measure_brightness(Path(pj.source_video), times, ExportOptions(hdr_tonemap=hdr_mode, **saved_frame()))
     if y is None:
         flash("grade", "error", "장면 밝기를 재지 못했습니다.")
         return
     v = auto_brightness(y)
-    cur = {f: float(S.get(_grade_key(f), 0.0)) for f in GRADE_FIELDS}
-    _grade_set({**cur, "brightness": v}, f"이 구간 평균 밝기 {y:.0f} → 목표 {AUTO_TARGET:.0f}에 맞춰 밝기를 {v:+.0f}로 했습니다. "
-                                        "미리보기로 확인하세요.")
+    _grade_set({**saved_grade(), "brightness": v}, f"이 구간 평균 밝기 {y:.0f} → 목표 {AUTO_TARGET:.0f}에 맞춰 밝기를 {v:+.0f}로 했습니다. "
+                                                  "미리보기로 확인하세요.")
+
+
+def _look_sliders(where, specs: list[tuple], cur: dict) -> dict:
+    """저장된 값으로 슬라이더를 그리고, 바뀐 값을 돌려준다. specs: [(필드, 라벨, 최소, 최대, help)]."""
+    out = {}
+    for f, label, lo, hi, help_ in specs:
+        out[f] = float(where.slider(label, lo, hi, value=min(hi, max(lo, cur[f])), step=1.0, help=help_))
+    return out
 
 
 def hdr_sibling() -> Path | None:
@@ -2505,44 +2519,27 @@ def hdr_sibling() -> Path | None:
 
 # ── 화면 크기·위치 (원본마다, project.frame) ───────────────────────────
 
-FRAME_DEFAULTS = {"zoom": 100.0, "pan_x": 0.0, "pan_y": 0.0}
-
-
-def _frame_key(f: str) -> str:
-    return f"frame_{f}_{pj.name}"
-
-
-def _frame_changed():
-    project().frame = {f: float(S.get(_frame_key(f), v)) for f, v in FRAME_DEFAULTS.items()}
-    save()
-    S.pop("preview", None)
-
-
-def _frame_set(values: dict):
-    for f, v in FRAME_DEFAULTS.items():                  # 입력칸 값을 직접 넣는다
-        S[_frame_key(f)] = float(values.get(f, v))
-    _frame_changed()
-
-
 def frame_panel(seg_s: float, seg_e: float, aspect: str, fill: str, hdr_mode: str) -> dict:
     """🔍 화면 크기·위치: 원본을 확대하고 보여줄 곳을 옮긴다 (원본 영상에만, 자막·끼워넣은 파일은 그대로)."""
-    for f, v in FRAME_DEFAULTS.items():
-        S.setdefault(_frame_key(f), float((pj.frame or {}).get(f, v)))
-    vals = {f: float(S[_frame_key(f)]) for f in FRAME_DEFAULTS}
-    changed = vals != FRAME_DEFAULTS
-    label = f" — 확대 {vals['zoom']:g}%" + (" · 위치 옮김" if vals["pan_x"] or vals["pan_y"] else "") if changed else ""
+    cur = saved_frame()
+    changed = cur != FRAME_DEFAULTS
+    label = f" — 확대 {cur['zoom']:g}%" + (" · 위치 옮김" if cur["pan_x"] or cur["pan_y"] else "") if changed else ""
     with st.expander("🔍 화면 크기·위치" + label, expanded=changed):
         st.caption("원본 영상을 확대하고, 남는 부분 안에서 보여줄 곳을 옮깁니다 (사람을 크게 보이게 할 때). 이 영상의 모든 릴스에 같이 쓰이고 "
                    "미리보기·썸네일·내보내기·캡컷 프로젝트에 모두 반영됩니다. 확대할수록 화질은 조금 떨어집니다 (4K 원본은 150%까지 무난).")
         left, right = st.columns([2, 1])
-        left.slider("확대 (%)", 100.0, 250.0, step=1.0, key=_frame_key("zoom"), on_change=_frame_changed)
-        left.slider("좌우 위치 (← 왼쪽 · 오른쪽 →)", -100.0, 100.0, step=1.0, key=_frame_key("pan_x"), on_change=_frame_changed,
-                    help="확대하거나 가로 영상을 9:16으로 자를 때 남는 부분 안에서 움직입니다. 0 = 가운데.")
-        left.slider("위아래 위치 (↑ 위 · 아래 ↓)", -100.0, 100.0, step=1.0, key=_frame_key("pan_y"), on_change=_frame_changed)
-        left.button("처음대로 (확대 없음)", key="frame_reset", disabled=not changed, on_click=_frame_set, args=({},))
+        vals = _look_sliders(left, [
+            ("zoom", "확대 (%)", 100.0, 250.0, None),
+            ("pan_x", "좌우 위치 (← 왼쪽 · 오른쪽 →)", -100.0, 100.0,
+             "확대하거나 가로 영상을 9:16으로 자를 때 남는 부분 안에서 움직입니다. 0 = 가운데."),
+            ("pan_y", "위아래 위치 (↑ 위 · 아래 ↓)", -100.0, 100.0, None)], cur)
+        if vals != cur:
+            _save_look(frame=vals)
+        left.button("처음대로 (확대 없음)", key="frame_reset", disabled=vals == FRAME_DEFAULTS,
+                    on_click=_save_look, kwargs={"frame": dict(FRAME_DEFAULTS)})
         t = round(seg_s + min(3.0, (seg_e - seg_s) / 2), 2)
-        o = ExportOptions(aspect=aspect, fill=fill, hdr_tonemap=hdr_mode, width=540, height=960, **(pj.grade or {}), **vals)
-        key = hashlib.md5(json.dumps([pj.source_video, t, aspect, fill, hdr_mode, pj.grade, vals]).encode()).hexdigest()[:12]
+        o = ExportOptions(aspect=aspect, fill=fill, hdr_tonemap=hdr_mode, width=540, height=960, **saved_grade(), **vals)
+        key = hashlib.md5(json.dumps([pj.source_video, t, aspect, fill, hdr_mode, saved_grade(), vals]).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"frame_{key}.png"
         try:
             if not png.exists():
@@ -2561,24 +2558,23 @@ def grade_panel(seg_s: float, seg_e: float) -> dict:
         st.warning(f"⚠️ 지금 영상(`{Path(pj.source_video).name}`)은 HDR이 아닌 **변환된 사본**으로 보입니다. 같은 폴더의 "
                    f"**`{sib.name}`**가 같은 길이의 휴대폰 HDR 원본입니다 — 그 파일을 불러오면 HDR 색 변환이 적용돼 더 밝고 선명하게 "
                    "나옵니다. (자막·컷은 원본 기준이라 길이가 같으면 그대로 쓸 수 있습니다.) 사본을 계속 쓰려면 아래 🎨에서 밝기를 올리세요.")
-    for f in GRADE_FIELDS:
-        S.setdefault(_grade_key(f), float((pj.grade or {}).get(f, 0.0)))
-    vals = {f: float(S[_grade_key(f)]) for f in GRADE_FIELDS}
-    changed = [f"{GRADE_FIELDS[f]} {v:+.0f}" for f, v in vals.items() if v]
+    cur = saved_grade()
+    changed = [f"{GRADE_FIELDS[f]} {v:+.0f}" for f, v in cur.items() if v]
     with st.expander("🎨 밝기·색 보정" + (f" — {', '.join(changed)}" if changed else ""), expanded=bool(changed or sib)):
         st.caption("원본 영상에만 적용됩니다 (자막·끼워넣은 파일은 그대로). 이 영상의 모든 릴스에 같이 쓰이고, "
                    "미리보기·자막 모양 미리보기·썸네일·내보내기에 모두 반영됩니다. 캡컷 프로젝트에는 들어가지 않습니다.")
-        g1, g2, g3 = st.columns(3)
-        g1.slider("밝기", -50.0, 50.0, step=1.0, key=_grade_key("brightness"), on_change=_grade_changed,
-                  help="중간 밝기를 올리고 내립니다. 검은 곳·흰 곳은 덜 바뀌어 화면이 뿌옇게 뜨지 않습니다.")
-        g2.slider("대비", -50.0, 50.0, step=1.0, key=_grade_key("contrast"), on_change=_grade_changed)
-        g3.slider("채도", -50.0, 50.0, step=1.0, key=_grade_key("saturation"), on_change=_grade_changed,
-                  help="+ = 색이 진하게, - = 흐리게")
+        g = st.columns(3)
+        vals = {}
+        for col, (f, help_) in zip(g, [("brightness", "중간 밝기를 올리고 내립니다. 검은 곳·흰 곳은 덜 바뀌어 화면이 뿌옇게 뜨지 않습니다."),
+                                       ("contrast", None), ("saturation", "+ = 색이 진하게, - = 흐리게")]):
+            vals |= _look_sliders(col, [(f, GRADE_FIELDS[f], -50.0, 50.0, help_)], cur)
+        if vals != cur:
+            _save_look(grade=vals)
         b1, b2 = st.columns(2)
         b1.button("✨ 밝기 자동으로 맞추기", key="grade_auto", width="stretch", on_click=_grade_auto,
                   args=(seg_s, seg_e, S.get("opt_hdr", "mobius")),
                   help=f"이 구간 몇 장면의 평균 밝기를 재서 목표({AUTO_TARGET:.0f})에 맞춥니다.")
-        b2.button("보정 없애기", key="grade_reset", width="stretch", disabled=not changed,
+        b2.button("보정 없애기", key="grade_reset", width="stretch", disabled=not any(vals.values()),
                   on_click=_grade_set, args=({}, "밝기·색 보정을 없앴습니다."))
         show_flash("grade")
     return vals

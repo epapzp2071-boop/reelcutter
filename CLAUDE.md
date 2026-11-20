@@ -445,8 +445,8 @@ class ManualProvider:
 | 엔딩 | `off` / `over` / `continue` / `fast` / `freeze` / `file` | `core.clipstate.ending_kind`, `core.compose.Ending` | `enabled`가 꺼져 있으면 나머지 값이 있어도 `off`. `fast`는 `src_in`(원본 기준)·`ff_speed`를 씀 |
 | 화자별 색 | 켜짐 / 꺼짐(보관) | `core.clipstate.set_speakers` | 끄면 `speakers` → `speakers_saved`로 옮겨 이름·색 보관, `line_speakers`는 그대로 |
 | 자막 줄 모양 | 레이어 > 화자 색 > 기본 | `core.export.line_layer_id` | 줄 키는 `line_key(원본 시작 시간)`. 자막 시간을 바꾸면 `LINE_MAPS`(line_layers·line_speakers)를 함께 옮긴다 (`_move_line_layer`, `_carry_line_maps`) |
-| 화면 크기·위치 | `project.frame` {zoom, pan_x, pan_y} | `core.export.frame_crop`(`_layout`에서 main=True일 때만), 캡컷은 `capcut_export._pan` | 원본 영상에만. 입력칸 키는 `frame_<필드>_<프로젝트>`, 바꿀 땐 `_frame_set` |
-| 밝기·색 보정 | `project.grade` {brightness, contrast, saturation} | `core.export.source_look`(HDR 변환 + `grade_filter`) | 원본 영상(본편·원본에서 가져오는 엔딩·썸네일·미리보기)에만. 입력칸 키는 `grade_<필드>_<프로젝트>` — 값을 바꿀 땐 `_grade_set`으로 직접 넣는다 |
+| 화면 크기·위치 | `project.frame` {zoom, pan_x, pan_y} | `core.export.frame_crop`(`_layout`에서 main=True일 때만), 캡컷은 `capcut_export._pan` | 원본 영상에만. 슬라이더는 key 없이 저장값으로 그린다, 바꿀 땐 `_save_look` |
+| 밝기·색 보정 | `project.grade` {brightness, contrast, saturation} | `core.export.source_look`(HDR 변환 + `grade_filter`) | 원본 영상(본편·원본에서 가져오는 엔딩·썸네일·미리보기)에만. 슬라이더는 key 없이 저장값으로 그린다(`_look_sliders`), 바꿀 땐 `_save_look` |
 | 자막 원천 | SRT 그대로 / 고친 자막 | `Project.subtitles`, `set_subtitles` | `subtitles_edited`가 None이면 SRT. 고친 뒤에는 원래 SRT(`srt_subs()`)와 비교해 '지운 말'을 찾는다 |
 
 `clipstate.summary(clip)`는 화면 맨 위 **이 릴스 상태** 줄과 제작 기록 요약에, `clipstate.problems(clip, duration)`은 "설정했지만 영상에 안 들어가는 것" 경고에 쓴다. 새 상태를 추가하면 이 두 함수와 `tests/test_clipstate.py`에 넣는다.
@@ -468,7 +468,7 @@ class ManualProvider:
 
 ① **고르기 칸(selectbox·radio)은 고른 항목을 '보이는 글자'로 기억한다.** 항목 글자에 시간·이름처럼 바뀌는 값이 들어가면, 바뀐 뒤 브라우저가 옛 글자를 보내 첫 항목으로 돌아간다 (캡컷 가져오기 뒤 다른 릴스가 열리던 오류). → `keep_pick` / `_pick_index`.
 ② **입력칸 키를 지워서 값을 '초기화'하지 말 것.** 브라우저가 기억하던 옛 값을 다시 보내 새 설정을 덮는다 (빨리감기 엔딩이 꺼진 채 저장되던 오류). 값이 저장되는 입력칸은 콜백에서 `S[key] = 값`으로 직접 넣는다 → `sync_clip_widgets(sel, clip)`. 지워도 되는 것은 버전 번호가 붙는 키뿐.
-②-b **다시 그리는 도중 또 다시 그리면(슬라이더를 빠르게 끌 때) 브라우저가 화면 아래쪽 입력칸을 빠뜨린 채 값을 보낼 수 있다.** Streamlit은 새 실행 시작 때 브라우저가 보낸 목록에 없는 입력칸 값을 지우고, 그 칸들은 최솟값(슬라이더 맨 왼쪽·검정·끔·첫 항목)으로 새로 만들어진다 (11-19 자막 스타일이 크기 30·위치 0·검정으로 저장된 오류). 스타일처럼 저장되는 값은 `core.style.style_wiped`로 '한꺼번에 비었는지' 보고, 그렇다면 저장하지 않고 다음 실행에서 저장값으로 되살린다(`sty_restore`, 레이어 `ly_<id>_restore`). 같은 패턴의 새 설정 화면을 만들면 같은 보호를 넣는다.
+②-b **다시 그리는 도중 또 다시 그리면(슬라이더를 빠르게 끌 때) 브라우저가 화면 아래쪽 입력칸을 빠뜨린 채 값을 보낼 수 있다.** Streamlit은 새 실행 시작 때 브라우저가 보낸 목록에 없는 입력칸 값을 지우고, 그 칸들은 최솟값(슬라이더 맨 왼쪽·검정·끔·첫 항목)으로 새로 만들어진다 (11-19 자막 스타일이 크기 30·위치 0·검정으로 저장된 오류). 스타일처럼 저장되는 값은 `core.style.style_wiped`로 '한꺼번에 비었는지' 보고, 그렇다면 저장하지 않고 다음 실행에서 저장값으로 되살린다(`sty_restore`, 레이어 `ly_<id>_restore`). 같은 패턴의 새 설정 화면을 만들면 같은 보호를 넣는다. **더 나은 방법(새 화면은 이것으로)**: 저장되는 설정 슬라이더는 `key` 없이 저장값을 `value=`로 넘겨 그리고, 돌려받은 값이 다르면 저장한다 (🎨 밝기·🔍 화면 크기 — `_look_sliders`). 그러면 브라우저가 칸을 놓쳐도 저장값으로 다시 그려진다 (11-20 밝기·대비·채도 -50, 위치 -100으로 까맣게 나온 오류).
 ③ **AppTest는 ①②를 잡지 못한다** (브라우저처럼 옛 값을 보내지 않음). 이런 변경은 "브라우저가 옛 값을 보내도 맞는가"를 코드로 따져 보고, 가능하면 옛 값을 `session_state`에 직접 넣어 흉내 낸다.
 ④ 콜백(`on_click`/`on_change`)은 스크립트보다 먼저 돈다 — 입력칸 값을 바꾸는 일은 콜백에서만. 같은 이름의 버튼 둘은 `key`가 필요하다. 펼침(expander) 안에 펼침은 못 넣는다(popover 사용).
 ⑤ `core/` 모듈을 고치면 실행 중인 앱은 옛 모듈을 쓴다 → run.bat을 다시 켜야 한다 (ImportError·옛 동작의 흔한 원인).
