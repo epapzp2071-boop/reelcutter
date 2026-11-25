@@ -77,6 +77,7 @@ reelcutter/
 │  ├─ capcut_export.py       # (선택) pycapcut으로 캡컷 초안 생성 — 타임라인 그대로(본편 조각·끼워넣기·덮기·배속·자막 텍스트)
 │  ├─ capcut_import.py       # 캡컷 초안 → 릴스로 되가져오기 (남긴 조각·배속·자막·고정 문구)
 │  ├─ speakers.py            # 화자 나누기(추측): 줄마다 목소리 높이 → 두 무리
+│  ├─ timeline_view.py       # 프리미어식 타임라인: 프록시(구간 ±10초, 화면·밝기만 적용) 만들기·찾기, 컴포넌트 데이터(payload), 남길 구간 정리
 │  ├─ subfx.py               # 자막 꾸밈: 테이프 느낌 자막바(글자 너비를 재서 도형으로)·아래에서 올라오기(낱말마다 move+clip). style.build_ass_layers가 부름
 │  └─ clipstate.py           # 릴스(clip) 상태 규칙 한곳: 컷 방식·엔딩 종류·화자 켜기/끄기·요약·경고 (10장)
 ├─ prompts/
@@ -484,3 +485,14 @@ class ManualProvider:
 - 영상 결과는 직접 볼 수 없으니: 길이(`media_info`), 장면 모음(ffmpeg `tile`), 음량 곡선(`waveform`)으로 확인하고, **소리는 확인하지 못했다고 사용자에게 말한다.**
 - 파일은 UTF-8·LF로 쓴다 (`write_bytes(text.encode("utf-8"))`). 셸 here-doc에 한글을 넣으면 깨질 수 있어 패치 스크립트는 파일로 만들어 실행한다.
 
+## 11. 🎬 타임라인 편집 화면 (2026-11-25)
+
+- 화면: `components/timeline/index.html` 하나 (빌드 없음, Streamlit 컴포넌트 메시지를 직접 주고받음). `app.py`의 `_timeline = components.declare_component(...)`.
+- 데이터: `tlv.payload(...)` — 모든 시간은 원본 기준. 플레이어는 프록시(원본 [a, b])를 재생하며 남길 구간(keeps) 밖은 건너뛰고, 자막은 `clip_events`(완성 영상 시간)를 `pieces`로 원본↔완성 시간을 바꿔 HTML로 겹쳐 그린다.
+- 프록시: `static/proxy/<화면설정 지문>_<a>_<b>.mp4` (git 제외). `.streamlit/config.toml`의 `enableStaticServing = true`로 `/app/static/proxy/…`에서 읽는다. 이미 덮는 프록시가 있으면 다시 만들지 않는다(`find_proxy`).
+- 편집 흐름: 컴포넌트가 `{op, nonce, …}`를 돌려줌 → `S.tl_pending`에 두고 `st.rerun()` → 다음 실행 **맨 앞(입력칸을 그리기 전)**에서 `apply_timeline_event`가 적용 (구간 입력칸 `s_<sel>`/`e_<sel>`도 바꿀 수 있게). 같은 nonce는 한 번만. 모든 편집은 `push_undo`/`undo_done`.
+  - op: `sub_update`·`subs_times`(롤링)·`sub_split`·`sub_delete`·`sub_add`·`sub_merge`·`sub_speaker`·`sub_layer`·`keeps`·`seg`·`undo`. 자막은 (i, orig=[s, e, text])로 찾는다(그새 바뀌었으면 적용하지 않고 알림).
+  - V1 조각을 고치면 `clip["keeps"]`(source="timeline") = 직접 다듬은 컷 → 템포 설정은 쉼. 템포를 다시 고르면 버려진다.
+- 레이아웃: 위 구간·상태 → `tl_box`(타임라인, 아래 값이 다 정해진 뒤 채움) → `edit_panel` 한 칸만 그림. 안 그리는 칸의 값은 저장값에서 읽는다(스타일 `pj.subtitle_style`, 엔딩 `clip["ending"]`, 화면·밝기 `saved_frame/grade`). 영상 옵션 `opt_*`는 매 실행 `S[k] = S.get(k)`로 살려 둔다.
+- **타임라인 위쪽 요소 수가 바뀌면 컴포넌트가 새로 그려져 확대·재생헤드가 초기화된다** → 늘었다 줄었다 하는 알림은 `st.container()` 한 칸 안에 (`clip_status`).
+- 확인: 브라우저 창에서 직접(테스트 작업물 복사본 + 다른 포트로 `streamlit run`). AppTest는 컴포넌트를 그리지 않는다.

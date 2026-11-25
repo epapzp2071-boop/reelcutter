@@ -1,6 +1,8 @@
 [server]
 # 처음 실행할 때 이메일을 묻지 않게 (브라우저는 run.bat이 연다)
 headless = true
+# 타임라인 플레이어가 미리보기 프록시 영상(static/proxy/)을 바로 읽게
+enableStaticServing = true
 
 [browser]
 gatherUsageStats = false

@@ -8,3 +8,5 @@ tests/_tmp/
 *.bak
 .streamlit/secrets.toml
 *.lnk
+static/proxy/
+.tmp.driveupload/

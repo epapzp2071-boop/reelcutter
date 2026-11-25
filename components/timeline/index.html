@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>ReelCutter timeline</title>
+<style>
+  :root { --bg:#1d1f23; --panel:#25282d; --line:#3a3e45; --text:#d7dae0; --dim:#8b9099; --accent:#4c8dff;
+          --v1:#3d6fb6; --v1sel:#5b8fe0; --gap:#5a2a2a; --sub:#6b4fa8; --subsel:#9a7be0; --txt:#a8742c; --ov:#2f8a6b;
+          --play:#ff4d4d; --margin:#15171a; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:var(--bg); color:var(--text); font:12px "Malgun Gothic","Pretendard",sans-serif;
+              user-select:none; overflow:hidden; }
+  #top { display:flex; gap:10px; padding:8px; height:470px; }
+  #monitor { display:flex; flex-direction:column; align-items:center; gap:6px; }
+  #screen { position:relative; background:#000; overflow:hidden; border:1px solid var(--line); }
+  #screen video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  #overlay { position:absolute; inset:0; pointer-events:none; }
+  #msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center;
+         color:#bbb; padding:20px; font-size:13px; }
+  #transport { display:flex; align-items:center; gap:4px; }
+  button { white-space:nowrap; background:#33373e; color:var(--text); border:1px solid #474c55; border-radius:4px; padding:4px 8px;
+           font:inherit; cursor:pointer; }
+  button:hover { background:#3d424a; } button:disabled { opacity:.4; cursor:default; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  #timecode { font:13px Consolas,monospace; min-width:220px; text-align:center; color:#fff; }
+  #inspector { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px;
+               overflow:auto; user-select:text; }
+  #inspector h3 { margin:0 0 8px; font-size:13px; color:#fff; }
+  #inspector .row { display:flex; gap:8px; align-items:center; margin:6px 0; flex-wrap:wrap; }
+  #inspector textarea { width:100%; height:70px; background:#16181b; color:#fff; border:1px solid var(--line);
+                        border-radius:4px; padding:6px; font:14px "Malgun Gothic",sans-serif; resize:vertical; }
+  #inspector input[type=number] { width:90px; background:#16181b; color:#fff; border:1px solid var(--line);
+                                  border-radius:4px; padding:3px 5px; font:12px Consolas,monospace; }
+  #inspector select { background:#16181b; color:#fff; border:1px solid var(--line); border-radius:4px; padding:3px; }
+  .chip { padding:3px 8px; border-radius:10px; border:1px solid #555; cursor:pointer; }
+  .chip.on { outline:2px solid #fff; }
+  .hint { color:var(--dim); line-height:1.6; }
+  .kbd { display:inline-block; padding:0 5px; border:1px solid #555; border-radius:3px; background:#2e3136;
+         font:11px Consolas,monospace; color:#ddd; }
+  #toolbar label, #toolbar span { white-space:nowrap; }
+  #toolbar { display:flex; align-items:center; gap:6px; overflow:hidden; padding:4px 8px; border-top:1px solid var(--line);
+             border-bottom:1px solid var(--line); background:var(--panel); height:36px; }
+  #toolbar .sp { flex:1; }
+  #status { color:var(--dim); }
+  #tl { display:flex; height:calc(100vh - 470px - 36px); min-height:200px; }
+  #labels { width:64px; flex:none; background:var(--panel); border-right:1px solid var(--line); }
+  #labels div { height:var(--h); display:flex; align-items:center; justify-content:center; color:var(--dim);
+                border-bottom:1px solid var(--line); font-weight:bold; }
+  #scroll { flex:1; overflow-x:auto; overflow-y:hidden; position:relative; }
+  #content { position:relative; height:100%; }
+  .track { position:absolute; left:0; border-bottom:1px solid var(--line); }
+  .blk { position:absolute; top:3px; bottom:3px; border-radius:3px; overflow:hidden; white-space:nowrap;
+         padding:2px 6px; color:#fff; font-size:11px; cursor:grab; }
+  .blk.sel { box-shadow:0 0 0 2px #fff inset; }
+  .blk .hl, .blk .hr { position:absolute; top:0; bottom:0; width:7px; cursor:ew-resize; }
+  .blk .hl { left:0; } .blk .hr { right:0; }
+  .blk .hl:hover, .blk .hr:hover { background:rgba(255,255,255,.35); }
+  .gap { position:absolute; top:3px; bottom:3px; cursor:pointer; border-radius:2px;
+         background:repeating-linear-gradient(45deg,#4a2323 0 6px,#5e2c2c 6px 12px); color:#e8a0a0;
+         font-size:10px; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  .gap.sel { box-shadow:0 0 0 2px #ffb0b0 inset; }
+  .outside { position:absolute; top:0; bottom:0; background:rgba(0,0,0,.55); pointer-events:none; }
+  #ruler { position:absolute; left:0; top:0; height:24px; background:#202226; border-bottom:1px solid var(--line);
+           cursor:pointer; }
+  .tick { position:absolute; top:12px; bottom:0; border-left:1px solid #555; }
+  .tick.major { top:4px; border-color:#888; }
+  .tick span { position:absolute; left:3px; top:-3px; color:#aaa; font:10px Consolas,monospace; white-space:nowrap; }
+  #playhead { position:absolute; top:0; bottom:0; width:0; border-left:2px solid var(--play); pointer-events:none; z-index:20; }
+  #playhead::before { content:""; position:absolute; left:-7px; top:0; border:6px solid transparent;
+                      border-top:9px solid var(--play); }
+  .seglim { position:absolute; top:24px; bottom:0; border-left:2px dashed #e6c34d; pointer-events:none; z-index:15; }
+  canvas#wave { position:absolute; left:0; }
+  #busy { position:fixed; right:10px; top:8px; background:#e6c34d; color:#000; padding:3px 8px; border-radius:4px;
+          display:none; z-index:50; }
+  .snapline { position:absolute; top:24px; bottom:0; border-left:1px solid #fff; opacity:.7; z-index:16; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="busy">저장 중…</div>
+<div id="top">
+  <div id="monitor">
+    <div id="screen"><video id="v" preload="auto" playsinline></video><div id="overlay"></div><div id="msg"></div></div>
+    <div id="transport">
+      <button id="bStart" title="구간 처음 (Home)">⏮</button>
+      <button id="bBack" title="1프레임 뒤 (←)">◀</button>
+      <button id="bPlay" class="primary" title="재생/정지 (Space)">▶ 재생</button>
+      <button id="bFwd" title="1프레임 앞 (→)">▶</button>
+      <button id="bEnd" title="구간 끝 (End)">⏭</button>
+    </div>
+    <div id="timecode"></div>
+  </div>
+  <div id="inspector"></div>
+</div>
+<div id="toolbar">
+  <button id="bAdd" title="재생헤드 위치에 새 자막 (N)">＋ 자막 추가</button>
+  <button id="bCut" title="재생헤드에서 자르기 (C)">✂ 자르기</button>
+  <button id="bDel" title="선택한 것 지우기 (Delete)">🗑 지우기</button>
+  <button id="bUndo" title="되돌리기 (Ctrl+Z)">↩ 되돌리기</button>
+  <span class="sp"></span>
+  <label><input type="checkbox" id="snap" checked> 자석(붙이기)</label>
+  <button id="bFit" title="구간 전체 보기">구간 맞춤</button>
+  <span>확대</span><input type="range" id="zoom" min="10" max="400" value="60" style="width:110px">
+  <span id="status"></span>
+</div>
+<div id="tl">
+  <div id="labels"></div>
+  <div id="scroll"><div id="content"></div></div>
+</div>
+<script>
+"use strict";
+// ── Streamlit 컴포넌트 연결 (빌드 없이 메시지만 주고받는다) ─────────────────────────
+function post(type, extra) { window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, extra || {}), "*"); }
+let nonce = 0;
+function send(ev) { ev.nonce = Date.now() + "_" + (++nonce); document.getElementById("busy").style.display = "block";
+                    post("streamlit:setComponentValue", {value: ev, dataType: "json"}); }
+function setHeight() { post("streamlit:setFrameHeight", {height: FRAME_H}); }
+
+const FRAME_H = 780;
+const TRACKS = [["V1", "영상", 46], ["A1", "소리", 40], ["S1", "자막", 46], ["T1", "문구", 26], ["V2", "덮기", 26]];
+const RULER = 24;
+let D = null;                 // 파이썬이 준 데이터
+let subs = [], keeps = [];    // 편집 중 사본
+let pps = 60;                 // 1초당 픽셀
+let t = 0;                    // 재생헤드 (원본 초)
+let sel = null;               // {type:"sub"|"piece"|"gap", i}
+let playing = false, dragging = null, lastVideo = null, fitted = false, lastFocus = null, focusText = false;
+const $ = id => document.getElementById(id);
+const v = $("v");
+
+window.addEventListener("message", e => {
+  const m = e.data || {};
+  if (m.type !== "streamlit:render") return;
+  const data = (m.args || {}).data;
+  if (!data) return;
+  $("busy").style.display = "none";
+  const first = !D;
+  D = data;
+  subs = D.subs.map(x => Object.assign({}, x));
+  keeps = D.keeps.map(x => x.slice());
+  if (first || t < D.range[0] || t > D.range[1]) t = D.keeps.length ? D.keeps[0][0] : D.seg[0];
+  if (sel && sel.type === "sub" && sel.key) {          // 같은 자막(시작 시간·문구)을 다시 고른다
+    const j = subs.findIndex(s => Math.abs(s.s - sel.key.s) < 0.02 || s.text === sel.key.text);
+    sel = j >= 0 ? {type: "sub", i: j, key: {s: subs[j].s, text: subs[j].text}} : null;
+  } else if (sel && sel.type !== "sub") sel = null;
+  if (D.focus && D.focus.s !== undefined && JSON.stringify(D.focus) !== lastFocus) {   // 새로 만든·나눈 자막을 고른다
+    lastFocus = JSON.stringify(D.focus);
+    const j = subs.findIndex(s => Math.abs(s.s - D.focus.s) < 0.02);
+    if (j >= 0) { sel = {type: "sub", i: j, key: {s: subs[j].s, text: subs[j].text}}; focusText = true; }
+  }
+  if (D.video !== lastVideo) { lastVideo = D.video; loadVideo(); }
+  if (!fitted) { fit(); fitted = true; }
+  layoutMonitor(); drawAll(); inspector(); setHeight();
+  if (focusText) { focusText = false; const ta = $("insText"); if (ta) { ta.focus(); ta.select(); } }
+});
+// 타임라인을 누르면 키보드 입력이 이 화면으로 오게 (단축키)
+addEventListener("mousedown", () => window.focus(), true);
+post("streamlit:componentReady", {apiVersion: 1});
+setHeight();
+
+// ── 시간 변환 ────────────────────────────────────────────────
+const fmt = (s, ff) => { s = Math.max(0, s); const m = Math.floor(s / 60), r = s - m * 60;
+  return String(m).padStart(2, "0") + ":" + (ff ? r.toFixed(2).padStart(5, "0") : String(Math.floor(r)).padStart(2, "0")); };
+function inKeep(x) { return keeps.findIndex(k => x >= k[0] - 1e-4 && x < k[1] - 1e-4); }
+function nextKeep(x) { for (const k of keeps) if (k[0] >= x - 1e-4) return k[0]; return null; }
+function viewOf(x) {                     // 원본 → 완성 영상 시간 (컷·끼워넣기·배속 반영). 컷 안이면 null
+  for (const p of D.pieces) if (p.kind === "main" && x >= p.a - 1e-4 && x < p.b) return (p.out + (x - p.a)) / D.speed;
+  return null;
+}
+function origOfView(vt) {
+  const out = vt * D.speed;
+  for (const p of D.pieces) if (out >= p.out - 1e-6 && out < p.out + p.len) return p.kind === "main" ? p.a + (out - p.out) : null;
+  const last = D.pieces.filter(p => p.kind === "main").pop();
+  return last ? last.b : D.seg[1];
+}
+const X = s => (s - D.range[0]) * pps;
+const T = x => D.range[0] + x / pps;
+
+// ── 모니터 (플레이어 + 자막 겹쳐 그리기) ──────────────────────────
+function layoutMonitor() {
+  const vert = D.aspect === "9:16";
+  const h = 400, w = vert ? Math.round(h * 9 / 16) : Math.round(h * 16 / 9 * 0.62);
+  $("screen").style.width = w + "px"; $("screen").style.height = (vert ? h : Math.round(w * 9 / 16)) + "px";
+}
+function loadVideo() {
+  if (D.video) { v.src = D.video; $("msg").textContent = ""; v.currentTime = Math.max(0, t - D.range[0]); }
+  else { v.removeAttribute("src"); v.load(); $("msg").textContent = "미리보기 영상을 만드는 중이거나 없습니다."; }
+}
+v.addEventListener("loadeddata", () => { v.currentTime = Math.max(0, t - D.range[0]); renderOverlay(); });
+v.addEventListener("error", () => { if (D && D.video) $("msg").textContent = "미리보기 영상을 열지 못했습니다. 프로그램을 다시 켜 보세요."; });
+
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
+function markup(text, st) {
+  if (!st.raw) return esc(text).replace(/\n/g, "<br>");
+  let out = "", on = false;
+  for (const part of String(text).split("*")) {
+    out += on ? `<span style="color:${st.highlight}">${esc(part)}</span>` : esc(part);
+    on = !on;
+  }
+  return out.replace(/\|\|/g, "<br>").replace(/\|/g, "<br>").replace(/\n/g, "<br>");
+}
+function hexA(hex, a) { const h = (hex || "#000000").replace("#", ""); const n = parseInt(h, 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; }
+function renderOverlay() {
+  const ov = $("overlay");
+  if (!D) return;
+  const vt = viewOf(t);
+  const W = $("screen").clientWidth, H = $("screen").clientHeight, k = H / 1920;
+  let html = "";
+  const vis = vt === null ? [] : D.events.filter(e => vt >= e[0] && vt < e[1]);
+  vis.sort((a, b) => (D.styles[a[3]] || {}).raw - (D.styles[b[3]] || {}).raw);
+  for (const [s, e, text, lid] of vis) {
+    const st = D.styles[lid] || D.styles.main;
+    const size = st.size * k * st.scale_y / 100, ol = (st.box ? 0 : st.outline) * k;
+    let shadow = "";
+    if (ol > 0) { const r = Math.max(0.6, ol); const sh = [];
+      for (let a = 0; a < 16; a++) sh.push(`${(Math.cos(a / 8 * Math.PI) * r).toFixed(1)}px ${(Math.sin(a / 8 * Math.PI) * r).toFixed(1)}px 0 ${st.outline_color}`);
+      shadow = `text-shadow:${sh.join(",")};`; }
+    const box = st.box ? `background:${hexA(st.box_color, st.box_opacity)};padding:${(size * 0.1).toFixed(1)}px ${(size * 0.35).toFixed(1)}px;` +
+      (st.box_shape === "tape" ? "clip-path:polygon(1% 8%,20% 2%,45% 9%,70% 1%,99% 7%,100% 50%,98% 93%,72% 99%,46% 91%,22% 98%,2% 92%,0 50%);" : "border-radius:2px;") : "";
+    const align = st.align === "left" ? "left" : st.align === "right" ? "right" : "center";
+    html += `<div style="position:absolute;left:${st.margin_x}%;right:${st.margin_x}%;bottom:${st.position}%;text-align:${align};` +
+      `transform:rotate(${st.angle}deg);transform-origin:50% 100%;opacity:${st.opacity}">` +
+      `<span style="display:inline-block;font-family:'${st.font_name}','Malgun Gothic',sans-serif;font-size:${size.toFixed(1)}px;` +
+      `line-height:1.18;font-weight:${st.bold ? 800 : 400};font-style:${st.italic ? "italic" : "normal"};` +
+      `text-decoration:${st.underline ? "underline" : "none"};color:${st.color};letter-spacing:${(st.spacing * k).toFixed(1)}px;` +
+      `transform:scaleX(${st.scale_x / st.scale_y});${shadow}${box}white-space:normal;word-break:keep-all;max-width:100%">${markup(text, st)}</span></div>`;
+  }
+  ov.innerHTML = html;
+  const vtxt = vt === null ? "컷 (잘리는 부분)" : "릴스 " + fmt(vt, true);
+  $("timecode").innerHTML = `원본 ${fmt(t, true)} · <b>${vtxt}</b> / ${fmt(D.view_len, true)}`;
+}
+
+// ── 재생 (컷은 건너뛴다) ───────────────────────────────────────
+function seek(x, fromVideo) {
+  t = Math.min(D.range[1], Math.max(D.range[0], x));
+  if (!fromVideo && D.video) v.currentTime = t - D.range[0];
+  $("playhead").style.left = X(t) + "px";
+  renderOverlay();
+  keepVisible();
+}
+function keepVisible() {
+  const sc = $("scroll"), x = X(t);
+  if (playing && (x < sc.scrollLeft || x > sc.scrollLeft + sc.clientWidth - 40)) sc.scrollLeft = x - 60;
+}
+function play() {
+  if (!D || !D.video || !keeps.length) return;
+  const end = keeps[keeps.length - 1][1];
+  if (t >= end - 0.05) seek(keeps[0][0]);
+  if (inKeep(t) < 0) { const n = nextKeep(t); seek(n === null ? keeps[0][0] : n); }
+  v.playbackRate = D.speed; v.preservesPitch = true;
+  v.play(); playing = true; $("bPlay").textContent = "⏸ 정지";
+  requestAnimationFrame(tick);
+}
+function pause() { v.pause(); playing = false; $("bPlay").textContent = "▶ 재생"; }
+function tick() {
+  if (!playing) return;
+  let x = D.range[0] + v.currentTime;
+  if (inKeep(x) < 0) {
+    const n = nextKeep(x);
+    if (n === null || n >= D.seg[1] + 30) { pause(); seek(keeps[keeps.length - 1][1] - 0.01); return; }
+    v.currentTime = n - D.range[0]; x = n;
+  }
+  seek(x, true);
+  requestAnimationFrame(tick);
+}
+$("bPlay").onclick = () => playing ? pause() : play();
+$("bStart").onclick = () => { pause(); seek(keeps.length ? keeps[0][0] : D.seg[0]); };
+$("bEnd").onclick = () => { pause(); seek(keeps.length ? keeps[keeps.length - 1][1] - 0.04 : D.seg[1]); };
+$("bBack").onclick = () => { pause(); seek(t - 1 / 30); };
+$("bFwd").onclick = () => { pause(); seek(t + 1 / 30); };
+
+// ── 타임라인 그리기 ────────────────────────────────────────────
+function trackTop(id) { let y = RULER; for (const [k, , h] of TRACKS) { if (k === id) return y; y += h; } return y; }
+function trackH(id) { return TRACKS.find(x => x[0] === id)[2]; }
+function fit() { const w = $("scroll").clientWidth || 900; pps = Math.max(10, Math.min(400, (w - 20) / (D.range[1] - D.range[0]))); $("zoom").value = pps; }
+function drawAll() {
+  const c = $("content"); c.innerHTML = "";
+  const W = Math.max($("scroll").clientWidth, X(D.range[1]) + 40);
+  c.style.width = W + "px";
+  const lab = $("labels"); lab.innerHTML = `<div style="--h:${RULER}px"></div>` +
+    TRACKS.map(([k, n, h]) => `<div style="--h:${h}px" title="${n}">${k}<br><small>${n}</small></div>`).join("");
+  // 눈금자
+  const r = document.createElement("div"); r.id = "ruler"; r.style.width = W + "px"; c.appendChild(r);
+  const step = pps > 120 ? 0.5 : pps > 40 ? 1 : pps > 15 ? 2 : 5, major = step * (pps > 120 ? 2 : 5);
+  for (let s = Math.ceil(D.range[0] / step) * step; s <= D.range[1]; s += step) {
+    const tk = document.createElement("div"); const isM = Math.abs(s / major - Math.round(s / major)) < 1e-6;
+    tk.className = "tick" + (isM ? " major" : ""); tk.style.left = X(s) + "px";
+    if (isM) tk.innerHTML = `<span>${fmt(s)}</span>`; r.appendChild(tk);
+  }
+  r.onmousedown = e => { pause(); const rect = c.getBoundingClientRect();
+    const mv = ev => seek(T(ev.clientX - rect.left)); mv(e);
+    const up = () => { removeEventListener("mousemove", mv); removeEventListener("mouseup", up); };
+    addEventListener("mousemove", mv); addEventListener("mouseup", up); };
+  // 트랙 바탕
+  for (const [k, , h] of TRACKS) { const tr = document.createElement("div"); tr.className = "track"; tr.id = "tr_" + k;
+    tr.style.top = trackTop(k) + "px"; tr.style.height = h + "px"; tr.style.width = W + "px"; c.appendChild(tr);
+    tr.onmousedown = e => { if (e.target === tr) { pause(); sel = null; inspector(); drawSel(); seek(T(e.offsetX)); } }; }
+  drawV1(); drawWave(); drawSubs(); drawTexts(); drawV2();
+  // 구간 밖 어둡게 + 구간 경계
+  const segS = keeps.length ? keeps[0][0] : D.seg[0], segE = keeps.length ? keeps[keeps.length - 1][1] : D.seg[1];
+  for (const [a, b] of [[D.range[0], segS], [segE, D.range[1]]]) if (b > a) {
+    const o = document.createElement("div"); o.className = "outside"; o.style.left = X(a) + "px"; o.style.width = (X(b) - X(a)) + "px";
+    o.style.top = RULER + "px"; c.appendChild(o); }
+  for (const s of [segS, segE]) { const l = document.createElement("div"); l.className = "seglim"; l.style.left = X(s) + "px"; c.appendChild(l); }
+  const ph = document.createElement("div"); ph.id = "playhead"; ph.style.left = X(t) + "px"; c.appendChild(ph);
+  const cut = D.keeps.length ? (D.keeps[D.keeps.length - 1][1] - D.keeps[0][0]) - D.keeps.reduce((a, k) => a + k[1] - k[0], 0) : 0;
+  $("status").textContent = `릴스 ${D.view_len.toFixed(1)}초 (배속 ${D.speed}x)` + (D.ending ? ` + 엔딩 ${D.ending}초` : "") +
+    ` · 마 제거 ${cut.toFixed(1)}초 · ${D.explicit ? "직접 다듬은 컷" : "템포 컷"}`;
+  $("bUndo").disabled = !D.undo; $("bUndo").title = D.undo ? "되돌리기: " + D.undo + " (Ctrl+Z)" : "되돌릴 작업 없음";
+  renderOverlay();
+}
+function block(track, cls, a, b, label, color, handles) {
+  const el = document.createElement("div"); el.className = cls; el.style.left = X(a) + "px";
+  el.style.width = Math.max(2, X(b) - X(a)) + "px"; if (color) el.style.background = color;
+  el.innerHTML = (label ? `<span>${label}</span>` : "") + (handles ? '<div class="hl"></div><div class="hr"></div>' : "");
+  $("tr_" + track).appendChild(el); return el;
+}
+function drawV1() {
+  keeps.forEach((k, i) => {
+    const el = block("V1", "blk", k[0], k[1], `영상 ${fmt(k[0], true)}`, "var(--v1)", true);
+    if (i > 0 && Math.abs(keeps[i - 1][1] - k[0]) < 0.005) el.style.borderLeft = "2px solid #111";   // 가위로 자른 자리
+    el.dataset.kind = "piece"; el.dataset.i = i;
+    if (sel && sel.type === "piece" && sel.i === i) el.classList.add("sel");
+    el.onmousedown = e => startDrag(e, "piece", i);
+    if (i + 1 < keeps.length && keeps[i + 1][0] - k[1] > 0.005) {
+      const g = document.createElement("div"); g.className = "gap"; g.style.left = X(k[1]) + "px";
+      g.style.width = (X(keeps[i + 1][0]) - X(k[1])) + "px"; g.textContent = (keeps[i + 1][0] - k[1]).toFixed(1) + "s 마";
+      g.title = "잘리는 부분 (마). 더블클릭 = 이 마 살리기"; if (sel && sel.type === "gap" && sel.i === i) g.classList.add("sel");
+      g.onmousedown = e => { e.stopPropagation(); pause(); sel = {type: "gap", i}; inspector(); drawSel(); seek(T(e.clientX - $("content").getBoundingClientRect().left)); };
+      g.ondblclick = e => { e.stopPropagation(); restoreGap(i); };
+      $("tr_V1").appendChild(g);
+    }
+  });
+}
+function drawWave() {
+  const tr = $("tr_A1"), h = trackH("A1");
+  const cv = document.createElement("canvas"); cv.id = "wave"; const w = Math.min(32000, Math.ceil(X(D.range[1])));
+  cv.width = w; cv.height = h; cv.style.width = w + "px"; tr.appendChild(cv);
+  const g = cv.getContext("2d"); const lo = D.speech_db - 35, hi = D.speech_db + 15;
+  for (const [a, b] of [[D.range[0], D.range[1]]]) { g.fillStyle = "#1a1c20"; g.fillRect(0, 0, w, h); }
+  D.wave.forEach((db, j) => { const s = D.range[0] + j * D.wave_step; const x = X(s);
+    const amp = Math.max(0, Math.min(1, (db - lo) / (hi - lo))) * (h - 6);
+    g.fillStyle = inKeep(s) >= 0 ? "#5fbf8f" : "#6b3a3a";
+    g.fillRect(x, (h - amp) / 2, Math.max(1, D.wave_step * pps - 0.3), Math.max(1, amp)); });
+}
+function subColor(s) { const sp = D.speakers.find(x => x.id === s.speaker) || D.speakers[0];
+  return sp ? sp.color : null; }
+function drawSubs() {
+  subs.forEach((s, i) => {
+    const el = block("S1", "blk", s.s, s.e, esc(s.text.replace(/\|/g, " ")), "var(--sub)", true);
+    const c = subColor(s); if (c) el.style.borderLeft = `4px solid ${c}`;
+    if (s.layer) el.style.background = "#7a4f86";
+    if (sel && sel.type === "sub" && sel.i === i) el.classList.add("sel");
+    el.title = s.text; el.onmousedown = e => startDrag(e, "sub", i);
+    el.ondblclick = e => { e.stopPropagation(); selectSub(i); const ta = $("insText"); if (ta) { ta.focus(); ta.select(); } };
+  });
+}
+function drawTexts() {
+  for (const L of D.texts) {
+    const a = L.start == null ? D.seg[0] : origOfView(L.start), b = L.end == null ? (keeps.length ? keeps[keeps.length - 1][1] : D.seg[1]) : origOfView(L.end);
+    const el = block("T1", "blk", a ?? D.seg[0], b ?? D.seg[1], esc(L.name), L.on ? "var(--txt)" : "#555", false);
+    el.style.cursor = "default"; el.title = "고정 문구 (아래 '레이어'에서 고칩니다)";
+  }
+}
+function drawV2() {
+  for (const o of D.overlays) { const el = block("V2", "blk", o.s, o.e, esc(o.name), "var(--ov)", false); el.style.cursor = "default"; el.title = "화면 덮기"; }
+  for (const x of D.inserts) { const el = block("V2", "blk", x.at, x.at + 0.12, "", "#e6c34d", false);
+    el.title = `끼워넣기: ${x.name} (${x.len}초)`; el.style.cursor = "default"; }
+}
+function drawSel() { document.querySelectorAll(".blk.sel,.gap.sel").forEach(e => e.classList.remove("sel"));
+  if (!sel) return;
+  if (sel.type === "gap") { const g = $("tr_V1").querySelectorAll(".gap")[gapIndex(sel.i)]; if (g) g.classList.add("sel"); return; }
+  const tr = sel.type === "sub" ? "tr_S1" : "tr_V1";
+  const el = [...$(tr).querySelectorAll(".blk")][sel.i]; if (el) el.classList.add("sel"); }
+function gapIndex(i) { let n = 0; for (let j = 0; j < i; j++) if (keeps[j + 1][0] - keeps[j][1] > 0.005) n++; return n; }
+
+// ── 끌기 (조각 가장자리·자막 이동/길이) ────────────────────────────
+function snapTargets(exclude) {
+  const out = [t];
+  keeps.forEach(k => out.push(k[0], k[1]));
+  subs.forEach((s, i) => { if (!(exclude && exclude.type === "sub" && exclude.i === i)) out.push(s.s, s.e); });
+  return out;
+}
+function snap(x, exclude) {
+  if (!$("snap").checked) return x;
+  let best = x, bd = 8 / pps;
+  for (const s of snapTargets(exclude)) if (Math.abs(s - x) < bd) { bd = Math.abs(s - x); best = s; }
+  showSnap(best !== x ? best : null); return best;
+}
+let snapEl = null;
+function showSnap(x) { if (!snapEl) { snapEl = document.createElement("div"); snapEl.className = "snapline"; }
+  if (x === null) { snapEl.remove(); return; } snapEl.style.left = X(x) + "px"; $("content").appendChild(snapEl); }
+function startDrag(e, type, i) {
+  e.stopPropagation(); pause();
+  const mode = e.target.classList.contains("hl") ? "l" : e.target.classList.contains("hr") ? "r" : "move";
+  const x0 = e.clientX, el = e.currentTarget;
+  if (type === "sub") selectSub(i); else { sel = {type: "piece", i}; inspector(); drawSel(); }
+  if (type === "piece" && mode === "move") { seek(T(e.clientX - $("content").getBoundingClientRect().left)); return; }
+  const o = type === "sub" ? {a: subs[i].s, b: subs[i].e} : {a: keeps[i][0], b: keeps[i][1]};
+  let lo, hi;
+  if (type === "sub") { lo = i > 0 ? subs[i - 1].e : D.range[0]; hi = i + 1 < subs.length ? subs[i + 1].s : D.range[1]; }
+  else { lo = i > 0 ? keeps[i - 1][1] : D.range[0]; hi = i + 1 < keeps.length ? keeps[i + 1][0] : D.range[1]; }
+  const minLen = type === "sub" ? 0.2 : 0.05;
+  // 맞닿은 자막의 경계를 끌면 두 자막이 같이 움직인다 (프리미어 '롤링 편집'). Alt를 누르면 이 자막만 (틈이 생김)
+  let roll = null;
+  if (type === "sub" && !e.altKey) {
+    if (mode === "l" && i > 0 && Math.abs(subs[i - 1].e - subs[i].s) < 0.01) { roll = i - 1; lo = subs[i - 1].s + minLen; }
+    if (mode === "r" && i + 1 < subs.length && Math.abs(subs[i + 1].s - subs[i].e) < 0.01) { roll = i + 1; hi = subs[i + 1].e - minLen; }
+  }
+  const rollEl = roll === null ? null : [...$("tr_S1").querySelectorAll(".blk")][roll];
+  const rollO = roll === null ? null : {s: subs[roll].s, e: subs[roll].e};
+  dragging = {type, i, moved: false};
+  const mv = ev => {
+    const dt = (ev.clientX - x0) / pps; if (Math.abs(ev.clientX - x0) > 2) dragging.moved = true;
+    let a = o.a, b = o.b;
+    if (mode === "l") a = Math.min(b - minLen, Math.max(lo, snap(o.a + dt, dragging)));
+    else if (mode === "r") b = Math.max(a + minLen, Math.min(hi, snap(o.b + dt, dragging)));
+    else { const len = o.b - o.a; a = snap(o.a + dt, dragging); a = Math.max(lo, Math.min(hi - len, a)); b = a + len;
+           const sb = snap(b, dragging); if (sb !== b && sb - len >= lo) { b = sb; a = b - len; } }
+    if (type === "sub") { subs[i].s = a; subs[i].e = b; } else { keeps[i] = [a, b]; }
+    el.style.left = X(a) + "px"; el.style.width = Math.max(2, X(b) - X(a)) + "px";
+    if (roll !== null) {
+      if (roll < i) subs[roll].e = a; else subs[roll].s = b;
+      rollEl.style.left = X(subs[roll].s) + "px"; rollEl.style.width = Math.max(2, X(subs[roll].e) - X(subs[roll].s)) + "px";
+    }
+    if (type === "sub") inspectorTimes(); else renderOverlay();
+  };
+  const up = () => {
+    removeEventListener("mousemove", mv); removeEventListener("mouseup", up); showSnap(null);
+    const d = dragging; dragging = null;
+    const same = type === "sub" ? Math.abs(subs[i].s - o.a) < 0.005 && Math.abs(subs[i].e - o.b) < 0.005
+                                : Math.abs(keeps[i][0] - o.a) < 0.005 && Math.abs(keeps[i][1] - o.b) < 0.005;
+    if (!d.moved) return;                             // 그냥 누른 것 (더블클릭이 같은 칸에 가도록 다시 그리지 않는다)
+    if (same) { drawAll(); return; }                  // 바뀐 게 없으면 보내지 않는다 (되돌리기 목록이 쌓이지 않게)
+    if (type === "sub" && roll !== null) {
+      send({op: "subs_times", changes: [i, roll].map(j => ({i: subs[j].i, orig: orig(j), s: +subs[j].s.toFixed(3), e: +subs[j].e.toFixed(3)}))});
+    } else if (type === "sub") commitSub(i, {s: subs[i].s, e: subs[i].e});
+    else send({op: "keeps", keeps: keeps.map(k => [+k[0].toFixed(3), +k[1].toFixed(3)])});
+  };
+  addEventListener("mousemove", mv); addEventListener("mouseup", up);
+}
+
+// ── 편집 보내기 ───────────────────────────────────────────────
+function orig(i) { const s = D.subs[i]; return [s.s, s.e, s.text]; }
+function commitSub(i, ch) {
+  const s = subs[i]; const o = orig(i);
+  send(Object.assign({op: "sub_update", i: s.i, orig: o, s: +s.s.toFixed(3), e: +s.e.toFixed(3), text: s.text}, ch || {}));
+}
+function restoreGap(i) { const nk = keeps.map(k => k.slice()); nk[i][1] = nk[i + 1][1]; nk.splice(i + 1, 1);
+  send({op: "keeps", keeps: nk}); }
+function deleteSel() {
+  if (!sel) return;
+  if (sel.type === "sub") send({op: "sub_delete", i: subs[sel.i].i, orig: orig(sel.i)});
+  else if (sel.type === "piece") { if (keeps.length < 2) return; const nk = keeps.filter((_, j) => j !== sel.i); send({op: "keeps", keeps: nk}); }
+  else if (sel.type === "gap") restoreGap(sel.i);
+  sel = null;
+}
+function cutAtPlayhead() {
+  const si = subs.findIndex(s => t > s.s + 0.1 && t < s.e - 0.1);
+  if (sel && sel.type === "piece" || si < 0) {      // 영상 조각을 가위로 (맞닿은 두 조각)
+    const ki = inKeep(t); if (ki < 0) return;
+    const k = keeps[ki]; if (t - k[0] < 0.05 || k[1] - t < 0.05) return;
+    const nk = keeps.map(x => x.slice()); nk.splice(ki, 1, [k[0], +t.toFixed(3)], [+t.toFixed(3), k[1]]);
+    sel = {type: "piece", i: ki + 1}; send({op: "keeps", keeps: nk}); return;
+  }
+  send({op: "sub_split", i: subs[si].i, orig: orig(si), at: +t.toFixed(3)});
+}
+function addSub() { send({op: "sub_add", at: +t.toFixed(3)}); }
+function undo() { if (D.undo) send({op: "undo"}); }
+$("bAdd").onclick = addSub; $("bCut").onclick = cutAtPlayhead; $("bDel").onclick = deleteSel; $("bUndo").onclick = undo;
+$("bFit").onclick = () => { fit(); drawAll(); };
+$("zoom").oninput = e => { const sc = $("scroll"); const mid = T(sc.scrollLeft + sc.clientWidth / 2);
+  pps = +e.target.value; drawAll(); sc.scrollLeft = X(mid) - sc.clientWidth / 2; };
+
+// ── 오른쪽 속성 칸 (프리미어의 효과 컨트롤처럼) ──────────────────────
+function selectSub(i) { sel = {type: "sub", i, key: {s: subs[i].s, text: subs[i].text}}; inspector(); drawSel(); }
+function inspectorTimes() {
+  if (!sel || sel.type !== "sub") return; const s = subs[sel.i];
+  const a = $("insS"), b = $("insE"); if (a) a.value = s.s.toFixed(2); if (b) b.value = s.e.toFixed(2);
+  const r = $("insView"); if (r) r.textContent = viewText(s.s, s.e);
+}
+function viewText(a, b) { const va = viewOf(a), vb = viewOf(Math.max(a, b - 0.001));
+  return va === null && vb === null ? "이 자막은 잘리는 부분(마) 안에 있어 영상에 안 나옵니다" :
+    `릴스 ${va === null ? "-" : fmt(va, true)} ~ ${vb === null ? "-" : fmt(vb, true)}`; }
+function inspector() {
+  const el = $("inspector");
+  if (!D) return;
+  if (!sel) {
+    el.innerHTML = `<h3>타임라인 편집</h3><div class="hint">
+      <b>자막</b>: 끌어서 옮기기 · 양 끝을 끌어서 길이 (붙어 있는 자막은 경계가 같이 움직임, <span class="kbd">Alt</span>+끌기 = 이 자막만) · 더블클릭으로 문구 고치기<br>
+      <b>영상(V1)</b>: 조각 양 끝을 끌어서 늘이기/줄이기 — 빨간 빗금(마) 쪽으로 끌면 잘린 부분이 살아납니다 · 빗금 더블클릭 = 그 마 살리기<br>
+      구간 처음·끝 조각을 바깥(어두운 곳)으로 끌면 릴스 구간이 늘어납니다<br><br>
+      <span class="kbd">Space</span> 재생/정지 &nbsp;<span class="kbd">←</span><span class="kbd">→</span> 1프레임 (Shift = 1초)
+      &nbsp;<span class="kbd">J</span><span class="kbd">L</span> 2초 &nbsp;<span class="kbd">Home</span><span class="kbd">End</span><br>
+      <span class="kbd">C</span> 재생헤드에서 자르기 (자막, 영상 조각을 골랐으면 영상) &nbsp;<span class="kbd">N</span> 자막 추가
+      &nbsp;<span class="kbd">Delete</span> 지우기 &nbsp;<span class="kbd">Ctrl+Z</span> 되돌리기<br>
+      <span class="kbd">I</span><span class="kbd">O</span> 재생헤드를 구간 시작/끝으로 &nbsp;<span class="kbd">+</span><span class="kbd">-</span> 확대/축소<br><br>
+      재생은 잘리는 부분을 건너뛰고 배속(${D.speed}x)으로 보여 줍니다. 자막 모양은 비슷하게 그린 것이고,
+      효과·엔딩까지 똑같은 결과는 아래 <b>📤 내보내기 → 미리보기 만들기</b>로 확인하세요.</div>`;
+    return;
+  }
+  if (sel.type === "sub") {
+    const s = subs[sel.i];
+    const sp = D.speakers.length ? `<div class="row">화자: ${D.speakers.map(x =>
+      `<span class="chip ${((s.speaker || D.speakers[0].id) === x.id) ? "on" : ""}" data-sp="${x.id}" style="background:${hexA(x.color, .35)}">${esc(x.name)}</span>`).join("")}</div>` : "";
+    const ly = D.sub_layers.length ? `<div class="row">모양: <select id="insLayer"><option value="">기본 자막</option>${D.sub_layers.map(L =>
+      `<option value="${L.id}" ${s.layer === L.id ? "selected" : ""}>${esc(L.name)}</option>`).join("")}</select></div>` : "";
+    el.innerHTML = `<h3>자막</h3>
+      <textarea id="insText" title="| = 줄바꿈, || = 다음 화면. Ctrl+Enter = 저장">${esc(s.text)}</textarea>
+      <div class="row">시작 <input type="number" id="insS" step="0.05" value="${s.s.toFixed(2)}"> 끝
+        <input type="number" id="insE" step="0.05" value="${s.e.toFixed(2)}"> <span class="hint">(원본 초)</span></div>
+      <div class="row hint" id="insView">${viewText(s.s, s.e)}</div>${sp}${ly}
+      <div class="row"><button id="insPlay">▶ 이 자막 재생</button><button id="insSplit">✂ 재생헤드에서 나누기 (C)</button>
+        <button id="insMerge">⤵ 다음과 합치기</button><button id="insDel">🗑 삭제</button></div>
+      <div class="hint">문구를 고친 뒤 칸 밖을 누르거나 Ctrl+Enter로 저장합니다.</div>`;
+    const ta = $("insText");
+    const saveText = () => { if (ta.value.trim() !== s.text) { s.text = ta.value.trim(); commitSub(sel.i, {text: s.text}); } };
+    ta.onblur = saveText; ta.onkeydown = ev => { if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); ta.blur(); } ev.stopPropagation(); };
+    for (const id of ["insS", "insE"]) { const inp = $(id); inp.onkeydown = ev => ev.stopPropagation();
+      inp.onchange = () => { const a = +$("insS").value, b = +$("insE").value; if (b - a >= 0.2) commitSub(sel.i, {s: a, e: b}); }; }
+    el.querySelectorAll("[data-sp]").forEach(c => c.onclick = () => send({op: "sub_speaker", i: s.i, orig: orig(sel.i), sid: c.dataset.sp}));
+    const lsel = $("insLayer"); if (lsel) lsel.onchange = () => send({op: "sub_layer", i: s.i, orig: orig(sel.i), lid: lsel.value});
+    $("insPlay").onclick = () => { seek(s.s); play(); };
+    $("insSplit").onclick = () => { if (t <= s.s || t >= s.e) seek((s.s + s.e) / 2); cutAtPlayhead(); };
+    $("insMerge").onclick = () => send({op: "sub_merge", i: s.i, orig: orig(sel.i)});
+    $("insDel").onclick = deleteSel;
+    return;
+  }
+  if (sel.type === "piece") {
+    const k = keeps[sel.i];
+    el.innerHTML = `<h3>영상 조각 ${sel.i + 1} / ${keeps.length}</h3>
+      <div class="row">원본 ${fmt(k[0], true)} ~ ${fmt(k[1], true)} (${(k[1] - k[0]).toFixed(2)}초)</div>
+      <div class="hint">양 끝을 끌어 늘이거나 줄입니다. 빨간 빗금(마) 쪽으로 끌면 잘렸던 부분이 다시 들어갑니다.</div>
+      <div class="row"><button id="pPlay">▶ 여기부터 재생</button><button id="pCut">✂ 재생헤드에서 자르기 (C)</button>
+        <button id="pDel" ${keeps.length < 2 ? "disabled" : ""}>🗑 이 조각 빼기</button></div>`;
+    $("pPlay").onclick = () => { seek(k[0]); play(); }; $("pCut").onclick = cutAtPlayhead; $("pDel").onclick = deleteSel;
+    return;
+  }
+  if (sel.type === "gap") {
+    const a = keeps[sel.i][1], b = keeps[sel.i + 1][0];
+    el.innerHTML = `<h3>잘리는 부분 (마)</h3><div class="row">원본 ${fmt(a, true)} ~ ${fmt(b, true)} (${(b - a).toFixed(2)}초)</div>
+      <div class="hint">조금만 살리려면 옆 영상 조각의 끝을 이쪽으로 끌어 오세요.</div>
+      <div class="row"><button id="gRestore" class="primary">↩ 이 마 모두 살리기</button><button id="gPlay">▶ 앞뒤 들어 보기</button></div>`;
+    $("gRestore").onclick = () => restoreGap(sel.i);
+    $("gPlay").onclick = () => { seek(Math.max(D.range[0], a - 1.5)); play(); };
+  }
+}
+
+// ── 단축키 ───────────────────────────────────────────────────
+addEventListener("keydown", e => {
+  if (!D || /^(INPUT|TEXTAREA|SELECT)$/.test((e.target || {}).tagName)) return;
+  const k = e.key;
+  if (k === " ") { e.preventDefault(); playing ? pause() : play(); }
+  else if (k === "ArrowLeft") { e.preventDefault(); pause(); seek(t - (e.shiftKey ? 1 : 1 / 30)); }
+  else if (k === "ArrowRight") { e.preventDefault(); pause(); seek(t + (e.shiftKey ? 1 : 1 / 30)); }
+  else if (k === "j" || k === "J") { pause(); seek(t - 2); }
+  else if (k === "l" || k === "L") { pause(); seek(t + 2); }
+  else if (k === "k" || k === "K") pause();
+  else if (k === "Home") { pause(); seek(keeps.length ? keeps[0][0] : D.seg[0]); }
+  else if (k === "End") { pause(); seek(keeps.length ? keeps[keeps.length - 1][1] - 0.04 : D.seg[1]); }
+  else if (k === "c" || k === "C") cutAtPlayhead();
+  else if (k === "n" || k === "N") addSub();
+  else if (k === "Delete" || k === "Backspace") { e.preventDefault(); deleteSel(); }
+  else if ((k === "z" || k === "Z") && (e.ctrlKey || e.metaKey)) { e.preventDefault(); undo(); }
+  else if (k === "i" || k === "I") send({op: "seg", s: +t.toFixed(3), e: keeps.length ? keeps[keeps.length - 1][1] : D.seg[1]});
+  else if (k === "o" || k === "O") send({op: "seg", s: keeps.length ? keeps[0][0] : D.seg[0], e: +t.toFixed(3)});
+  else if (k === "+" || k === "=") { $("zoom").value = Math.min(400, pps * 1.3); $("zoom").oninput({target: $("zoom")}); }
+  else if (k === "-") { $("zoom").value = Math.max(10, pps / 1.3); $("zoom").oninput({target: $("zoom")}); }
+  else if (k === "Escape") { sel = null; inspector(); drawSel(); }
+});
+addEventListener("resize", () => { if (D) drawAll(); });
+</script>
+</body>
+</html>

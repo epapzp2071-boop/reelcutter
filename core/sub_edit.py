@@ -78,3 +78,23 @@ def delete(subs, i: int):
     out = list(subs[:i]) + list(subs[i + 1:])
     focus = out[i] if i < len(out) else (out[i - 1] if out else None)
     return out, focus
+
+
+def split_at_time(subs, i: int, t: float):
+    """자막 i를 t초에서 두 자막으로 (타임라인의 가위). 글은 시간 비율에 가장 가까운 어절 경계에서 나눈다.
+    어절이 하나뿐이면 같은 글을 두 번 쓴다. 반환: (새 목록, 뒤쪽 자막)."""
+    s, e, text = subs[i]
+    t = min(max(float(t), s + MIN_LEN / 2), e - MIN_LEN / 2)
+    if e - s < MIN_LEN or t <= s or t >= e:
+        return list(subs), subs[i]
+    words = tokens(text)
+    if len(words) >= 2:
+        frac = (t - s) / (e - s)
+        total = _chars(text)
+        k = min(range(1, len(words)), key=lambda k: abs(_chars(" ".join(words[:k])) / total - frac))
+        a, b = split_parts(text, k)
+    else:
+        a = b = text
+    t = round(t, 3)
+    second = (t, e, b)
+    return list(subs[:i]) + [(s, t, a), second] + list(subs[i + 1:]), second

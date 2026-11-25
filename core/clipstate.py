@@ -21,6 +21,14 @@ class CutMode(str, Enum):
 CUT_LABEL = {CutMode.CAPCUT: "캡컷에서 가져온 컷", CutMode.TEMPO: "템포 컷", CutMode.LEGACY: "영상 전체 무음 컷(예전 방식)"}
 
 
+def cut_label(clip: dict, has_project_cuts: bool = False) -> str:
+    """화면에 보일 컷 방식 이름. 남길 구간(keeps)은 캡컷에서 가져왔거나 타임라인에서 직접 다듬은 것."""
+    mode = cut_mode(clip, has_project_cuts)
+    if mode is CutMode.CAPCUT and clip.get("keeps_source") == "timeline":
+        return "직접 다듬은 컷"
+    return CUT_LABEL[mode]
+
+
 def cut_mode(clip: dict, has_project_cuts: bool = False) -> CutMode:
     """이 릴스를 무엇으로 자르는지. 우선순위: 캡컷 조각 > 릴스 템포 > (템포를 정한 적 없고 전체 컷이 있으면) 예전 방식."""
     if clip.get("keeps"):
@@ -31,15 +39,18 @@ def cut_mode(clip: dict, has_project_cuts: bool = False) -> CutMode:
 
 
 def use_tempo(clip: dict, tempo: dict | None = None) -> None:
-    """템포 컷으로 바꾼다 (캡컷 조각은 버림). tempo를 주면 그 설정으로."""
+    """템포 컷으로 바꾼다 (캡컷·직접 다듬은 조각은 버림). tempo를 주면 그 설정으로."""
     clip.pop("keeps", None)
+    clip.pop("keeps_source", None)
     if tempo is not None:
         clip["tempo"] = tempo
 
 
-def use_capcut_keeps(clip: dict, keeps: list) -> None:
-    """캡컷에서 가져온 조각으로 자르게 한다 (템포 설정은 남겨 둬 '템포 컷으로' 돌아갈 수 있다)."""
+def use_capcut_keeps(clip: dict, keeps: list, source: str = "capcut") -> None:
+    """남길 조각으로 자르게 한다 — 캡컷에서 가져왔거나(source="capcut") 타임라인에서 다듬은 것("timeline").
+    템포 설정은 남겨 둬 '템포 컷으로' 돌아갈 수 있다."""
     clip["keeps"] = [[round(float(a), 3), round(float(b), 3)] for a, b in keeps]
+    clip["keeps_source"] = source
 
 
 def ending_kind(clip_or_ending) -> str:
@@ -70,7 +81,7 @@ def summary(clip: dict, has_project_cuts: bool = False, with_cut: bool = False) 
     """릴스 설정 한 줄 요약에 쓸 조각들 (화면의 상태 줄·제작 기록)."""
     bits = []
     if with_cut:
-        bits.append(CUT_LABEL[cut_mode(clip, has_project_cuts)])
+        bits.append(cut_label(clip, has_project_cuts))
     if clip.get("speed", 1.0) != 1.0:
         bits.append(f"배속 {clip['speed']:g}x")
     if clip.get("layers"):

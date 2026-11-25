@@ -16,6 +16,7 @@ import pandas  # noqa: F401  plotly는 이미 메모리에 있는 pandas를 그�
 #                              반쯤 불러온 pandas를 잡아 AttributeError가 난다. 시작할 때 미리 다 불러 둔다.
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
 from core import cache, clipstate, ffmpeg_utils, highlights, history, paths, speakers, sub_edit, sync, tempo, waveform
@@ -33,9 +34,10 @@ from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_ree
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core.capcut_import import cuts_of_keeps, import_draft, keep_markup, list_drafts, replace_subtitles, text_position
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
-from core.export import clip_subs, layer_list, line_key, line_layer_id, media_info_any
+from core.export import clip_events, clip_subs, layer_list, line_key, line_layer_id, media_info_any
 from core.thumbnail import Thumbnail, render_thumbnail
 from core.timeline import merge_cuts
+from core import timeline_view as tlv
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -827,7 +829,7 @@ def _strip_fillers(sel: str, seg_s: float, seg_e: float):
     mode, t = clip_cut_mode(clip), clip_tempo(clip)
     note = "" if (mode is CutMode.TEMPO and t.cut_removed) else \
         " (템포 컷을 쓸 때 잘립니다 — 지금은 " + ("'자막에서 지운 말은 소리도 자르기'가 꺼져 있음" if mode is CutMode.TEMPO
-                                             else clipstate.CUT_LABEL[mode] + "을 쓰는 중") + ")"
+                                             else clipstate.cut_label(clip) + "을 쓰는 중") + ")"
     S.retime_msg = ("ok", f"말버릇 {n}개를 자막에서 뺐습니다. 그 말소리도 템포에서 잘립니다{note}.")
 
 
@@ -875,7 +877,7 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
     ver = S.get("tempo_ver", 0)
     if clip_cut_mode(clip) is CutMode.CAPCUT:
         k1, k2 = st.columns([4, 1], vertical_alignment="center")
-        k1.info("✂️ **캡컷에서 가져온 컷**을 쓰고 있습니다 (캡컷에서 남긴 조각만 씀). 아래에서 세기를 고르거나 "
+        k1.info(f"✂️ **{clipstate.cut_label(clip)}**을 쓰고 있습니다 (그때 남긴 조각만 씀 — 타임라인에서 계속 다듬을 수 있음). 아래에서 세기를 고르거나 "
                 "오른쪽 버튼을 누르면 이 프로그램의 템포 컷으로 돌아갑니다.")
         k2.button("템포 컷으로", key=f"drop_keeps_{sel}", on_click=_drop_keeps, args=(sel,), width="stretch")
     r1, r2 = st.columns([3, 2], vertical_alignment="center")
@@ -2583,164 +2585,374 @@ def grade_panel(seg_s: float, seg_e: float) -> dict:
 def clip_status(sel: str, clip: dict):
     """이 릴스가 지금 어떤 상태인지 한 줄로 (컷 방식·배속·화자·엔딩…), 뜻대로 안 나올 설정은 경고로. 되돌리기도 여기서."""
     bits = clipstate.summary(clip, bool(pj.cuts), with_cut=True)
-    a, b = st.columns([3, 2], vertical_alignment="center")
-    a.caption("**이 릴스 상태** — " + " · ".join(bits))
-    undo_button(b, f"undo_top_{sel}")
-    for msg in clipstate.problems(clip, duration):
-        st.warning("⚠️ " + msg)
-    show_flash("undo")
+    with st.container():                                # 늘었다 줄었다 하는 알림은 한 칸 안에 (아래 타임라인 자리가 그대로 → 새로 그려지지 않음)
+        a, b = st.columns([3, 2], vertical_alignment="center")
+        a.caption("**이 릴스 상태** — " + " · ".join(bits))
+        undo_button(b, f"undo_top_{sel}")
+        for msg in clipstate.problems(clip, duration):
+            st.warning("⚠️ " + msg)
+        show_flash("undo")
+
+
+# ── 🎬 프리미어식 타임라인 (components/timeline) ─────────────────────────
+# 위: 프로그램 모니터(컷을 건너뛰며 재생, 자막을 겹쳐 그림) + 속성 칸, 아래: V1 영상·A1 소리·S1 자막·T1 문구·V2 덮기 트랙.
+# 끌어서 고친 결과는 이벤트로 돌아온다 → S.tl_pending에 두고 다시 실행 → 다음 실행 맨 앞(입력칸을 그리기 전)에서 적용한다.
+
+_timeline = components.declare_component("reel_timeline", path=str(ROOT / "components" / "timeline"))
+PROXY_DIR = ROOT / "static" / "proxy"
+
+
+def _same_sub(x, o) -> bool:
+    return abs(float(x[0]) - float(o[0])) < 0.002 and abs(float(x[1]) - float(o[1])) < 0.002 and x[2] == o[2]
+
+
+def _find_sub(allsubs, i, orig):
+    if orig is None:
+        return None
+    if isinstance(i, int) and 0 <= i < len(allsubs) and _same_sub(allsubs[i], orig):
+        return i
+    return next((k for k, x in enumerate(allsubs) if _same_sub(x, orig)), None)
+
+
+TL_LABELS = {"sub_update": "자막 고치기", "subs_times": "자막 경계 옮기기", "sub_split": "자막 나누기", "sub_delete": "자막 삭제", "sub_add": "자막 추가",
+             "sub_merge": "자막 합치기", "sub_speaker": "자막 화자 바꾸기", "sub_layer": "자막 모양 바꾸기",
+             "keeps": "영상 조각 다듬기", "seg": "구간 시작·끝 바꾸기"}
+
+
+def _set_seg(sel: str, clip: dict, a: float, b: float):
+    clip["start"], clip["end"] = round(a, 3), round(b, 3)
+    S[f"s_{sel}"], S[f"e_{sel}"] = float(clip["start"]), float(clip["end"])   # 입력칸도 같이 (그리기 전이라 넣을 수 있다)
+
+
+def apply_timeline_event(sel: str, clip: dict, ev: dict):
+    """타임라인에서 온 편집 하나를 적용한다 (되돌리기에 쌓는다). 입력칸을 그리기 전에 부른다."""
+    op = ev.get("op")
+    if op == "undo":
+        undo_last()
+        return
+    if op not in TL_LABELS:
+        return
+    allsubs = sorted(active_subs(), key=lambda x: (x[0], x[1]))
+    push_undo(TL_LABELS[op], sel)
+    if op in ("keeps", "seg"):
+        seg_s, seg_e = float(clip.get("start", 0.0)), float(clip.get("end", 0.0))
+        lo, hi = 0.0, duration                          # 화면이 이미 프록시 범위로 막아 준다 — 여기선 영상 길이만 지킨다
+        if op == "keeps":
+            keeps = tlv.sanitize_keeps(ev.get("keeps"), lo, hi)
+        else:
+            a, b = max(0.0, float(ev["s"])), min(duration, float(ev["e"]))
+            if b - a < 0.5:
+                S.undo_stack.pop()
+                return
+            cur = clip.get("keeps") or [list(k) for k in Plan(seg_s, seg_e, clip_cuts(clip, seg_s, seg_e)[0]).keeps]
+            keeps = tlv.sanitize_keeps([[max(x, a), min(y, b)] for x, y in cur if y > a and x < b], a, b)
+            if keeps and a < keeps[0][0]:
+                keeps[0][0] = round(a, 3)                # 앞으로 늘린 만큼은 살린다
+            if keeps and b > keeps[-1][1]:
+                keeps[-1][1] = round(b, 3)
+        if not keeps:
+            S.undo_stack.pop()
+            flash("tl", "warn", "남길 영상이 없어 바꾸지 않았습니다.")
+            return
+        clipstate.use_capcut_keeps(clip, keeps, source="timeline")
+        a, b = keeps[0][0], keeps[-1][1]
+        if op == "seg" or a < seg_s - 1e-3 or b > seg_e + 1e-3:   # 구간 밖으로 늘렸으면 구간도 넓힌다
+            _set_seg(sel, clip, min(a, seg_s) if op == "keeps" else a, max(b, seg_e) if op == "keeps" else b)
+        save()
+    elif op == "subs_times":                          # 맞닿은 두 자막의 경계를 같이 옮김 (롤링 편집)
+        idx = [(_find_sub(allsubs, c.get("i"), c.get("orig")), c) for c in ev.get("changes") or []]
+        if not idx or any(i is None for i, _ in idx):
+            S.undo_stack.pop()
+            flash("tl", "warn", "자막이 그새 바뀌어 적용하지 못했습니다. 다시 해 주세요.")
+            return
+        new_all = list(allsubs)
+        for i, c in idx:
+            if float(c["e"]) - float(c["s"]) < 0.1:
+                continue
+            new_all[i] = (round(float(c["s"]), 3), round(float(c["e"]), 3), allsubs[i][2])
+            _move_line_layer(allsubs[i][0], new_all[i][0])
+        pj.set_subtitles(new_all)
+        _carry_line_maps(allsubs, active_subs())
+        save()
+        S.sub_ver = S.get("sub_ver", 0) + 1
+    else:
+        i = _find_sub(allsubs, ev.get("i"), ev.get("orig")) if op != "sub_add" else None
+        if op != "sub_add" and i is None:
+            S.undo_stack.pop()
+            flash("tl", "warn", "자막이 그새 바뀌어 적용하지 못했습니다. 다시 해 주세요.")
+            return
+        focus = None
+        if op == "sub_update":
+            s0 = allsubs[i][0]
+            text = str(ev.get("text", allsubs[i][2])).strip()
+            if not text:
+                new_all, focus = sub_edit.delete(allsubs, i)
+            else:
+                new_all, focus = sub_edit.update(allsubs, i, start=ev.get("s"), end=ev.get("e"), text=text)
+                _move_line_layer(s0, focus[0])
+        elif op == "sub_split":
+            new_all, focus = sub_edit.split_at_time(allsubs, i, float(ev["at"]))
+        elif op == "sub_delete":
+            new_all, focus = sub_edit.delete(allsubs, i)
+            focus = None
+        elif op == "sub_add":
+            new_all, focus = sub_edit.insert_after(allsubs, None, text="새 자막", length=1.5, at=float(ev["at"]))
+        elif op == "sub_merge":
+            new_all, focus = sub_edit.merge_next(allsubs, i)
+        elif op in ("sub_speaker", "sub_layer"):
+            name, val = ("line_speakers", ev.get("sid")) if op == "sub_speaker" else ("line_layers", ev.get("lid"))
+            m = clip.setdefault(name, {})
+            k = line_key(allsubs[i][0])
+            if val:
+                m[k] = val
+            else:
+                m.pop(k, None)
+            new_all = allsubs
+        pj.set_subtitles(new_all)
+        _carry_line_maps(allsubs, active_subs())
+        save()
+        S.sub_ver = S.get("sub_ver", 0) + 1
+        if focus is not None and op in ("sub_add", "sub_split"):
+            S.tl_focus = {"s": round(float(focus[0]), 3), "n": S.get("tl_nonce", "")}
+    undo_done()
+    S.pop("preview", None)
+
+
+def ensure_proxy(o: ExportOptions, seg_s: float, seg_e: float):
+    """타임라인 플레이어용 프록시 (없으면 만든다). 반환: (주소 또는 None, 범위, 알림)."""
+    if not st.get_option("server.enableStaticServing"):
+        return None, tlv.proxy_range(seg_s, seg_e, duration), "타임라인 플레이어를 쓰려면 프로그램을 다시 켜 주세요 (설정이 바뀌었습니다)."
+    sig = tlv.proxy_sig(pj.source_video, o)
+    found = tlv.find_proxy(PROXY_DIR, sig, seg_s, min(seg_e, duration - 2.0))   # 이미 덮는 프록시가 있으면 그대로
+    if found:
+        f, prange = found
+        return f"/app/static/proxy/{f.name}", prange, None
+    prange = tlv.proxy_range(seg_s, seg_e, duration)
+    out = PROXY_DIR / tlv.proxy_name(sig, *prange)
+    PROXY_DIR.mkdir(parents=True, exist_ok=True)
+    bar = st.progress(0.0, "타임라인 미리보기 영상 만드는 중… (구간을 크게 바꾸거나 화면·밝기를 바꾸면 한 번씩)")
+    try:
+        tlv.make_proxy(Path(pj.source_video), *prange, o, out,
+                       progress=lambda x: bar.progress(x, f"타임라인 미리보기 영상 만드는 중… {x * 100:.0f}%"))
+        tlv.prune_proxies(PROXY_DIR)
+    except FFmpegError as e:
+        bar.empty()
+        show_ffmpeg_error(e)
+        return None, prange, "미리보기 영상을 만들지 못했습니다."
+    bar.empty()
+    return f"/app/static/proxy/{out.name}", prange, None
+
+
+def timeline_editor(sel: str, clip: dict, seg_s: float, seg_e: float, plan: Plan, opts: ExportOptions,
+                    ending: Ending):
+    video, prange, note = ensure_proxy(opts, seg_s, seg_e)
+    if note:
+        st.info(note)
+    allsubs = sorted(active_subs(), key=lambda x: (x[0], x[1]))
+    events = clip_events(allsubs, plan, opts, ending)
+    u = undo_top()
+    data = tlv.payload(seg=(seg_s, seg_e), prange=prange, plan=plan, o=opts, subs=allsubs, events=events, clip=clip,
+                       speakers=clip.get("speakers") or [], sub_layers=_sub_layers(clip), curve=curve,
+                       speech_db=waveform.speech_level(curve) if curve is not None and len(curve) else -30.0,
+                       video_url=video, keeps_explicit=clip_cut_mode(clip) is CutMode.CAPCUT,
+                       undo_label=u["label"] if u else None,
+                       ending_len=ending.length if ending.active and ending.mode == "append" else 0.0,
+                       keeps=clip.get("keeps") if clip_cut_mode(clip) is CutMode.CAPCUT else None)
+    data["focus"] = S.pop("tl_focus", None)
+    ev = _timeline(data=data, key=f"tl_{sel}", default=None)
+    if ev and ev.get("nonce") and ev["nonce"] != S.get("tl_nonce"):
+        S.tl_nonce = ev["nonce"]
+        S.tl_pending = (sel, ev)
+        st.rerun()
+    show_flash("tl")
+
+
+
+EDIT_PANELS = {"export": "📤 내보내기", "video": "🎬 영상·화면", "style": "🅰️ 자막 스타일", "layers": "📌 자막 레이어",
+               "subs": "📝 자막 목록·화자", "tempo": "⚡ 템포(마 제거)", "ending": "🏁 엔딩", "thumb": "🖼 썸네일"}
 
 
 def page_edit():
-    st.header("② 편집 · 내보내기")
     hls = pj.highlights
     options = [h["id"] for h in hls] + ["__custom__"]
     names = {h["id"]: f"{h['title']} ({short_time(h['start'])}~{short_time(h['end'])})" for h in hls}
     names["__custom__"] = "직접 구간 지정"
     keep_pick("selected_hl", options, options[0])
-    sel = st.selectbox("구간", options, format_func=names.get, key="selected_hl",
-                       on_change=lambda: S.pop("preview", None))
+    for k, v in OPT_DEFAULTS.items():                   # 영상 옵션 칸을 안 그리는 실행에도 값이 남게
+        S[k] = S.get(k, v)
+    S["edit_panel"] = S.get("edit_panel", "export")
+    pend = S.pop("tl_pending", None)                    # 타임라인에서 온 편집 (입력칸을 그리기 전에 적용)
+    if pend and pend[0] == S.get("selected_hl"):
+        h0 = next((x for x in hls if x["id"] == pend[0]), None)
+        apply_timeline_event(pend[0], h0 if h0 else pj.custom_clip, pend[1])
+
+    top1, top2, top3, top4 = st.columns([5, 1.3, 1.3, 2.2], vertical_alignment="bottom")
+    sel = top1.selectbox("릴스(구간)", options, format_func=names.get, key="selected_hl",
+                         on_change=lambda: S.pop("preview", None))
     S["selected_hl__last"] = sel
     h = next((x for x in hls if x["id"] == sel), None)
-
     if h:
         base_s, base_e = h["start"], h["end"]
     else:
         base_s, base_e = pj.custom_clip.get("start", 0.0), pj.custom_clip.get("end", min(30.0, duration))
-    c1, c2 = st.columns(2)
-    seg_s = c1.number_input("시작(초, 원본 기준)", 0.0, duration, float(base_s), 0.1, format="%.1f", key=f"s_{sel}")
-    seg_e = c2.number_input("끝(초, 원본 기준)", 0.0, duration, float(base_e), 0.1, format="%.1f", key=f"e_{sel}")
+    seg_s = top2.number_input("시작(원본 초)", 0.0, duration, float(base_s), 0.1, format="%.1f", key=f"s_{sel}")
+    seg_e = top3.number_input("끝(원본 초)", 0.0, duration, float(base_e), 0.1, format="%.1f", key=f"e_{sel}")
     if seg_e <= seg_s:
         st.error("끝이 시작보다 뒤여야 합니다.")
         return
-    if h and (seg_s, seg_e) != (h["start"], h["end"]):
-        if st.button("이 시간으로 후보 저장"):
-            h["start"], h["end"] = round(seg_s, 3), round(seg_e, 3)
-            save()
-
-    st.button("이 구간을 새 후보로 복사", on_click=copy_as_candidate, args=(sel, seg_s, seg_e),
-              help="같은 후보로 구간을 바꿔 릴스를 여러 개 만들면 썸네일·엔딩·끼워넣기 설정을 함께 쓰게 됩니다. "
-                   "새 후보로 복사하면 지금 설정을 가진 별도의 릴스가 되어 서로 영향을 주지 않습니다.")
-
-    show_flash("copy")
+    with top4:
+        if h and (seg_s, seg_e) != (h["start"], h["end"]):
+            if st.button("이 시간으로 후보 저장", width="stretch"):
+                h["start"], h["end"] = round(seg_s, 3), round(seg_e, 3)
+                save()
+        st.button("이 구간을 새 후보로 복사", on_click=copy_as_candidate, args=(sel, seg_s, seg_e), width="stretch",
+                  help="같은 후보로 구간을 바꿔 릴스를 여러 개 만들면 썸네일·엔딩·끼워넣기 설정을 함께 쓰게 됩니다. "
+                       "새 후보로 복사하면 지금 설정을 가진 별도의 릴스가 되어 서로 영향을 주지 않습니다.")
+    with st.container():
+        show_flash("copy")
     clip = h if h else pj.custom_clip
     if not h and (clip.get("start"), clip.get("end")) != (seg_s, seg_e):
         clip["start"], clip["end"] = round(seg_s, 3), round(seg_e, 3)
         save()
     clip_status(sel, clip)
-    media_panel(clip, seg_s, seg_e)
+    tl_box = st.container()                             # 타임라인은 아래에서 값이 다 정해진 뒤 여기에 그린다
+
+    panel = st.segmented_control("설정", list(EDIT_PANELS), format_func=EDIT_PANELS.get, key="edit_panel",
+                                 label_visibility="collapsed") or "export"
     cuts = clip_cuts(clip, seg_s, seg_e)[0]
     inserts, overlays = from_dicts(Insert, clip.get("inserts")), from_dicts(Overlay, clip.get("overlays"))
     plan = Plan(seg_s, seg_e, cuts, inserts, clip.get("speed", 1.0))
 
-    # 영상 옵션
-    st.subheader("영상 옵션")
-    o1, o2, o3, o4 = st.columns(4)
-    for k, v in OPT_DEFAULTS.items():
-        S.setdefault(k, v)
-    aspect = o1.radio("비율", ["9:16", "original"], format_func={"9:16": "9:16 (릴스)", "original": "원본 비율"}.get,
-                      key="opt_aspect")
-    fill = o2.radio("9:16 채우기", ["crop", "blur"], format_func={"crop": "가운데 크롭", "blur": "위아래 흐림 배경"}.get,
-                    disabled=aspect != "9:16", key="opt_fill")
-    fps_keep = o3.radio("fps", ["30", "원본 유지"], key="opt_fps") == "원본 유지"
-    burn = o4.checkbox("자막 입히기", key="opt_burn")
-    hdr_mode = "mobius"
-    if ffmpeg_utils.is_hdr(S.info):
-        hdr_mode = o4.radio("HDR 원본 색 변환", ["mobius", "hable"], help="휴대폰 HDR 영상을 일반 화면용으로 바꿉니다.",
-                            format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get, key="opt_hdr")
+    # 🎬 영상·화면
+    if panel == "video":
+        st.subheader("영상 옵션")
+        o1, o2, o3, o4 = st.columns(4)
+        o1.radio("비율", ["9:16", "original"], format_func={"9:16": "9:16 (릴스)", "original": "원본 비율"}.get,
+                 key="opt_aspect")
+        o2.radio("9:16 채우기", ["crop", "blur"], format_func={"crop": "가운데 크롭", "blur": "위아래 흐림 배경"}.get,
+                 disabled=S.opt_aspect != "9:16", key="opt_fill")
+        o3.radio("fps", ["30", "원본 유지"], key="opt_fps")
+        o4.checkbox("자막 입히기", key="opt_burn")
+        if ffmpeg_utils.is_hdr(S.info):
+            o4.radio("HDR 원본 색 변환", ["mobius", "hable"], help="휴대폰 HDR 영상을 일반 화면용으로 바꿉니다.",
+                     format_func={"mobius": "자연스럽게 (기본)", "hable": "차분하게"}.get, key="opt_hdr")
+    aspect, fill, burn = S.opt_aspect, S.opt_fill, bool(S.opt_burn)
+    fps_keep = S.opt_fps == "원본 유지"
+    hdr_mode = S.opt_hdr if ffmpeg_utils.is_hdr(S.info) else "mobius"
     opt_state = {k: S.get(k, v) for k, v in OPT_DEFAULTS.items()}
-    frame = frame_panel(seg_s, seg_e, aspect, fill, hdr_mode)
-    grade = grade_panel(seg_s, seg_e)
+    if panel == "video":
+        frame = frame_panel(seg_s, seg_e, aspect, fill, hdr_mode)
+        grade = grade_panel(seg_s, seg_e)
+        media_panel(clip, seg_s, seg_e)
+    else:
+        frame, grade = saved_frame(), saved_grade()
+        if hdr_sibling():
+            st.warning(f"⚠️ 지금 영상은 HDR이 아닌 변환된 사본으로 보입니다 — 같은 폴더의 `{hdr_sibling().name}`를 불러오면 "
+                       "더 밝고 선명합니다. (🎬 영상·화면 칸에서 자세히)")
     opt_state["frame"] = frame
     opt_state["grade"] = grade                          # 제작 기록에도 남겨 '기록 당시 설정으로 열기'로 되살린다
 
     subs_t = active_subs()
     in_seg = [x for x in subs_t if x[1] > seg_s and x[0] < seg_e]
-    style = style_panel(aspect, fill, seg_s, seg_e, in_seg)
+    style = style_panel(aspect, fill, seg_s, seg_e, in_seg) if panel == "style" \
+        else SubtitleStyle.from_dict(pj.subtitle_style)
     base_opts = ExportOptions(aspect=aspect, fill=fill, fps=None if fps_keep else 30, burn_subs=burn, style=style,
                               hdr_tonemap=hdr_mode, speed=plan.speed, main_effect=clip.get("main_effect", "none"),
                               **grade, **frame)
-    layers_panel(sel, clip, base_opts, seg_s, seg_e, in_seg)
+    if panel == "layers":
+        layers_panel(sel, clip, base_opts, seg_s, seg_e, in_seg)
     opts = replace(base_opts, layers=clip.get("layers") or [], main_effect=clip.get("main_effect", "none"),
                    line_layers=clip.get("line_layers") or {}, speakers=clip.get("speakers") or [],
                    line_speakers=clip.get("line_speakers") or {})
-    subtitle_editor(sel, seg_s, seg_e, plan, opts)
-    tempo_panel(clip, sel, seg_s, seg_e)                # 자막을 다 고친 뒤 마지막에 템포(마 제거)
+    if panel == "subs":
+        subtitle_editor(sel, seg_s, seg_e, plan, opts)
+    if panel == "tempo":
+        tempo_panel(clip, sel, seg_s, seg_e)
     subs_t = active_subs()
-    ending = ending_panel(clip, plan, sel)
-    thumbnail_panel(clip, plan, sel, opts, seg_s, seg_e)
+    ending = ending_panel(clip, plan, sel) if panel == "ending" else Ending.from_dict(clip.get("ending"))
+    if panel == "thumb":
+        thumbnail_panel(clip, plan, sel, opts, seg_s, seg_e)
+
+    with tl_box:                                        # 🎬 타임라인 (맨 위에 보인다)
+        timeline_editor(sel, clip, seg_s, seg_e, plan, opts, ending)
+
+    if panel == "export":
+        export_panel(sel, clip, seg_s, seg_e, cuts, plan, opts, style, ending, inserts, overlays, opt_state,
+                     subs_t, in_seg, burn, aspect, fill, hdr_mode, grade, frame)
+
+
+def export_panel(sel, clip, seg_s, seg_e, cuts, plan, opts, style, ending, inserts, overlays, opt_state,
+                 subs_t, in_seg, burn, aspect, fill, hdr_mode, grade, frame):
+    """📤 내보내기: 최종 미리보기(효과·엔딩 포함) · mp4 + SRT · 캡컷 보내기·가져오기."""
     # 결과물 이름 = 썸네일 제목. 다른 릴스가 같은 이름을 쓰고 있으면 '(2)'를 붙여 덮어쓰지 않는다
     base_name = history.reel_name(clip, seg_s, seg_e)
     out = history.output_path(pj.dir, base_name, sel, seg_s, seg_e,
                               own_files=[(clip.get("thumbnail") or {}).get("saved")])
     title = out.stem
     extra = dict(inserts=inserts, overlays=overlays, ending=ending)
-
-    # 미리보기
-    st.subheader("미리보기")
-    key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode, grade, frame,
-                          clip.get("inserts"), clip.get("overlays"), clip.get("ending"),
-                          clip.get("layers"), clip.get("line_layers"), clip.get("main_effect"),
-                          clip.get("speakers"), clip.get("line_speakers")], ensure_ascii=False)
-    pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
-    prev_path = pj.cache_dir / "preview" / f"{pkey}.mp4"
-    if st.button("미리보기 만들기 (저해상도)"):
-        if not prev_path.exists():
-            bar = st.progress(0.0, "미리보기 만드는 중…")
+    left, right = st.columns([1, 1])
+    with left:
+        st.subheader("내보내기")
+        custom_dir = bool(os.environ.get(paths.EXPORT_KEY, "").strip())
+        st.markdown(f"**내보내기 폴더**: `{paths.export_root(pj.dir)}`" + ("" if custom_dir else " (작업 폴더 안, 기본)"))
+        d2, d3 = st.columns(2)
+        d2.button("폴더 바꾸기…", width="stretch", on_click=pick_export_dir,
+                  help="이 PC에서 내보내는 모든 릴스를 이 폴더 아래 릴스 이름 폴더에 저장합니다.")
+        d3.button("기본으로", width="stretch", disabled=not custom_dir, on_click=set_export_dir, args=(None,))
+        show_flash("export_dir", default="error")
+        st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)"
+                   + (f" — '{base_name}' 이름은 다른 릴스가 쓰고 있어 번호를 붙였습니다." if title != base_name else ""))
+        if not burn and in_seg:
+            st.warning("**'자막 입히기'가 꺼져 있어 영상에 자막이 들어가지 않습니다** (자막은 .srt 파일로만 따로 저장). "
+                       "자막을 넣으려면 **🎬 영상·화면** 칸에서 켜세요.")
+        if st.button("mp4 + SRT 내보내기" if burn or not in_seg else "mp4 + SRT 내보내기 (자막 없이)", type="primary",
+                     width="stretch"):
+            bar = st.progress(0.0, "내보내는 중…")
             try:
-                export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, prev_path,
-                            preview_options(opts), progress=lambda x: bar.progress(x, "미리보기 만드는 중…"), **extra)
+                res = export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, out, opts,
+                                  progress=lambda x: bar.progress(x, f"내보내는 중… {x * 100:.0f}%"), **extra)
+                bar.empty()
+                st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초) — ③ 제작 기록에 남겼습니다.")
+                S.last_export = str(res["mp4"])
+                thumb = history.thumbnail_path(out)
+                history.record(pj.dir, kind="mp4", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
+                               options=opt_state, style=style.to_dict(), mp4=res["mp4"], srt=res["srt"],
+                               thumbnail=thumb if thumb.exists() else None, duration=res["duration"])
             except FFmpegError as e:
+                bar.empty()
                 show_ffmpeg_error(e)
-            bar.empty()
-        S.preview = str(prev_path)
-    if S.get("preview") == str(prev_path) and prev_path.exists():
-        v1, v2 = st.columns([1, 2])
-        v1.video(str(prev_path))
-        events = clip_subs(subs_t, plan, opts, ending)
-        if events:
-            with v2.expander("릴스 시간 기준 자막", expanded=True):
-                st.dataframe([{"시작": f"{a:.2f}", "끝": f"{b:.2f}", "자막": t} for a, b, t in events],
-                             hide_index=True, width="stretch")
-
-    # 내보내기
-    st.subheader("내보내기")
-    custom_dir = bool(os.environ.get(paths.EXPORT_KEY, "").strip())
-    d1, d2, d3 = st.columns([4, 1, 1], vertical_alignment="center")
-    d1.markdown(f"**내보내기 폴더**: `{paths.export_root(pj.dir)}`" + ("" if custom_dir else " (작업 폴더 안, 기본)"))
-    d2.button("폴더 바꾸기…", width="stretch", on_click=pick_export_dir,
-              help="이 PC에서 내보내는 모든 릴스를 이 폴더 아래 릴스 이름 폴더에 저장합니다.")
-    d3.button("기본으로", width="stretch", disabled=not custom_dir, on_click=set_export_dir, args=(None,))
-    show_flash("export_dir", default="error")
-    st.caption(f"저장 위치: `{out}` (+ 같은 이름의 .srt)"
-               + (f" — '{base_name}' 이름은 다른 릴스가 쓰고 있어 번호를 붙였습니다." if title != base_name else ""))
-    if not burn and in_seg:
-        st.warning("**'자막 입히기'가 꺼져 있어 영상에 자막이 들어가지 않습니다** (자막은 .srt 파일로만 따로 저장). "
-                   "자막을 넣으려면 위 **영상 옵션**에서 켜세요.")
-    if st.button("mp4 + SRT 내보내기" if burn or not in_seg else "mp4 + SRT 내보내기 (자막 없이)", type="primary"):
-        bar = st.progress(0.0, "내보내는 중…")
-        try:
-            res = export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, out, opts,
-                              progress=lambda x: bar.progress(x, f"내보내는 중… {x * 100:.0f}%"), **extra)
-            bar.empty()
-            st.success(f"완료: {res['mp4'].name} ({res['duration']:.1f}초) — ③ 제작 기록에 남겼습니다.")
-            S.last_export = str(res["mp4"])
-            thumb = history.thumbnail_path(out)
-            history.record(pj.dir, kind="mp4", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
-                           options=opt_state, style=style.to_dict(), mp4=res["mp4"], srt=res["srt"],
-                           thumbnail=thumb if thumb.exists() else None, duration=res["duration"])
-        except FFmpegError as e:
-            bar.empty()
-            show_ffmpeg_error(e)
-    if S.get("last_export") and Path(S.last_export).exists():
-        if st.button("내보낸 폴더 열기"):
-            os.startfile(Path(S.last_export).parent)
+        if S.get("last_export") and Path(S.last_export).exists():
+            if st.button("내보낸 폴더 열기"):
+                os.startfile(Path(S.last_export).parent)
+    with right:
+        st.subheader("최종 미리보기")
+        st.caption("타임라인 플레이어는 빠른 확인용입니다. 자막 효과·엔딩·끼워넣기까지 최종과 똑같이 보려면 만들어 보세요.")
+        key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode,
+                              grade, frame, clip.get("inserts"), clip.get("overlays"), clip.get("ending"),
+                              clip.get("layers"), clip.get("line_layers"), clip.get("main_effect"),
+                              clip.get("speakers"), clip.get("line_speakers")], ensure_ascii=False)
+        pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
+        prev_path = pj.cache_dir / "preview" / f"{pkey}.mp4"
+        if st.button("미리보기 만들기 (저해상도)", width="stretch"):
+            if not prev_path.exists():
+                bar = st.progress(0.0, "미리보기 만드는 중…")
+                try:
+                    export_clip(Path(pj.source_video), seg_s, seg_e, cuts, subs_t, prev_path,
+                                preview_options(opts), progress=lambda x: bar.progress(x, "미리보기 만드는 중…"), **extra)
+                except FFmpegError as e:
+                    show_ffmpeg_error(e)
+                bar.empty()
+            S.preview = str(prev_path)
+        if S.get("preview") == str(prev_path) and prev_path.exists():
+            v1, _ = st.columns([2, 1])
+            v1.video(str(prev_path))
 
     def capcut_done(r):
         history.record(pj.dir, kind="capcut", clip_id=sel, clip=clip, seg_s=seg_s, seg_e=seg_e, title=title,
                        options=opt_state, style=style.to_dict(), draft=r["name"])
-    capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, capcut_done)
-    capcut_import_panel(sel, clip)
+    with st.expander("캡컷 프로젝트로 보내기 · 캡컷에서 다시 가져오기"):
+        capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, capcut_done)
+        capcut_import_panel(sel, clip)
 
 
 def capcut_panel(title, seg_s, seg_e, cuts, subs_t, opts, extra, on_done=None):
