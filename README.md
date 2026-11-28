@@ -7,6 +7,9 @@
 ## 왜 만들었나
 보드게임 쇼핑몰 네모네모네의 홍보 릴스를 '함께 풀며 대화하는 관계' 컨셉으로 바꾸면서, 긴 토크 영상에서 릴스 구간을 골라 편집하는 데 1편당 약 1시간이 걸렸습니다.
 
+- 인스타그램: [@nnn_logic](https://www.instagram.com/nnn_logic/)
+- 홈페이지: [nemonemone.kr](https://nemonemone.kr/?utm_source=github&utm_medium=cpc&utm_campaign=orginc)
+
 ## 어떻게
 AI(Claude)에게는 영상을 보여 주지 않고 자막 텍스트만 주고, 구간 고르기만 맡겼습니다. 기준은 첫 3초 후킹, 이야기 완결성, 맥락 없이도 이해되는지입니다. 무음 제거, 자막 배치, 세로 크롭, 내보내기는 코드가 처리합니다.
 
