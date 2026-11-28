@@ -1900,7 +1900,7 @@ def place_ending_subs(clip: dict, k: str, length: float):
 
 
 def _fast_ending(sel: str, start: float):
-    """⏩ 노노그램 빨리감기 엔딩: 릴스 끝 장면부터 원본 24초를 3초에 (8배), 영상 소리 30%."""
+    """⏩ 빨리감기 엔딩: 릴스 끝 장면부터 원본 24초를 3초에 (8배), 영상 소리 30%."""
     clip = get_clip(sel)
     push_undo("빨리감기 엔딩 넣기", sel)
     old = Ending.from_dict(clip.get("ending"))
@@ -1921,8 +1921,8 @@ def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
     end = Ending.from_dict(clip.get("ending"))
     k = f"end_{sel}"
     q1, q2 = st.columns([3, 2], vertical_alignment="center")
-    q1.button("⏩ 노노그램 빨리감기 엔딩 바로 넣기", key=f"{k}_ffquick", on_click=_fast_ending, args=(sel, plan.seg_e),
-              help="릴스가 끝난 뒤 원본에서 노노그램을 두는 장면을 8배 빠르게 3초 붙입니다. 아래에서 시작점·배속·길이를 고칠 수 있습니다.")
+    q1.button("⏩ 빨리감기 엔딩 바로 넣기", key=f"{k}_ffquick", on_click=_fast_ending, args=(sel, plan.seg_e),
+              help="릴스가 끝난 뒤 원본의 다음 장면을 8배 빠르게 3초 붙입니다. 아래에서 시작점·배속·길이를 고칠 수 있습니다.")
     if end.fast:
         q2.caption(f"⏩ 빨리감기 엔딩 사용 중 ({end.ff_speed:g}배, {end.length:g}초)")
     on = st.toggle("엔딩 멘트 넣기", end.enabled, key=f"{k}_on",
@@ -1960,7 +1960,7 @@ def ending_panel(clip: dict, plan: Plan, sel: str) -> Ending:
             b1, b2 = st.columns(2)
             b1.button("릴스 끝 장면부터", key=f"{k}_ff_here", width="stretch",
                       on_click=lambda: S.update({f"{k}_ffin": float(plan.seg_e)}))
-            b2.button("원본 맨 끝 (판이 완성되는 장면)", key=f"{k}_ff_last", width="stretch",
+            b2.button("원본 맨 끝 (완성되는 장면)", key=f"{k}_ff_last", width="stretch",
                       on_click=lambda: S.update({f"{k}_ffin": round(max(0.0, dur - S[f"{k}_len"] * S[f"{k}_ffsp"] - 0.2), 1)}))
             need = length * ff_speed
             st.caption(f"원본 {short_time(src_in)} ~ {short_time(src_in + need)} ({need:.0f}초)를 {length:g}초에 "
