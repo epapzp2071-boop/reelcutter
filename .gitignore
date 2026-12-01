@@ -10,3 +10,4 @@ tests/_tmp/
 *.lnk
 static/proxy/
 .tmp.driveupload/
+static/fonts/

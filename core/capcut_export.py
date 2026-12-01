@@ -12,6 +12,7 @@ from pathlib import Path
 
 from core import ffmpeg_utils
 from core.compose import Ending, Insert, Overlay, Plan, is_image
+from core.style import px_border_to_cc, px_to_cc
 from core.export import ExportOptions, clip_events, layer_list, output_size, source_look, to_sdr
 from core.style import plain_markup
 
@@ -74,7 +75,7 @@ def text_params(style, W: int, H: int, lines: int = 1) -> dict:
     """우리 자막 스타일(세로 1920px 기준) → 캡컷 텍스트 설정(근사값)."""
     cc = _cc()
     px = style.size * H / 1920
-    size = round(style.size / 12, 1)                   # 캡컷 글자 크기 단위 근사 (72px → 6.0)
+    size = round(px_to_cc(style.size, style.font_file), 1)   # 캡컷 글자 크기 (글꼴 윗선~아랫선 비율 반영, core.style)
     center = style.position / 100 * H + lines * px * 1.25 / 2   # 자막 아랫면 위치 + 글자 높이 절반
     params = dict(
         style=cc.TextStyle(size=size, bold=style.bold, italic=style.italic, underline=style.underline,
@@ -87,7 +88,7 @@ def text_params(style, W: int, H: int, lines: int = 1) -> dict:
     if style.box:
         params["background"] = cc.TextBackground(color=style.box_color, alpha=style.box_opacity)
     elif style.outline > 0:
-        params["border"] = cc.TextBorder(color=_rgb(style.outline_color), width=min(100.0, style.outline * 10))
+        params["border"] = cc.TextBorder(color=_rgb(style.outline_color), width=min(100.0, round(px_border_to_cc(style.outline, size), 1)))
     return params
 
 

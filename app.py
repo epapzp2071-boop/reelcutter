@@ -21,8 +21,8 @@ from dotenv import load_dotenv
 
 from core import cache, clipstate, ffmpeg_utils, highlights, history, paths, speakers, sub_edit, sync, tempo, waveform
 from core.clipstate import CutMode
-from core.export import (AUTO_TARGET, ExportOptions, audio_clip, auto_brightness, export_clip, measure_brightness,
-                         preview_options, render_style_frame)
+from core.export import (AUTO_TARGET, ExportOptions, audio_clip, auto_brightness, clean_override, export_clip,
+                         measure_brightness, preview_options, render_style_frame)
 from core.ffmpeg_utils import FFmpegError
 from core.llm import PROVIDERS, LLMError, get_provider
 from core.project import Project, list_projects
@@ -32,6 +32,7 @@ from core.project import (delete_layer_preset, delete_style_preset, load_default
 from core.style import ALIGNS, BOX_SHAPES, EFFECTS, SubtitleStyle, style_wiped, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
+from core import fontpack, spans, sub_templates
 from core.capcut_import import cuts_of_keeps, import_draft, keep_markup, list_drafts, replace_subtitles, text_position
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
 from core.export import clip_events, clip_subs, layer_list, line_key, line_layer_id, media_info_any
@@ -132,7 +133,7 @@ UNDO_MAX = 10
 
 def _undo_state(p) -> dict:
     return {"subtitles_edited": p.subtitles_edited, "subtitle_edits": p.subtitle_edits,
-            "highlights": p.highlights, "custom_clip": p.custom_clip}
+            "highlights": p.highlights, "custom_clip": p.custom_clip, "subtitle_style": p.subtitle_style}
 
 
 def _fingerprint(p) -> str:
@@ -172,6 +173,9 @@ def undo_last():
     p.highlights[:] = st_["highlights"]
     p.custom_clip.clear()
     p.custom_clip.update(st_["custom_clip"])
+    if "subtitle_style" in st_ and st_["subtitle_style"] != p.subtitle_style:   # 트랙 스타일에 반영·템플릿 넣기
+        p.subtitle_style = st_["subtitle_style"]
+        S.sty_restore = True
     _reset_clip_widgets(u["sel"], get_clip(u["sel"]))
     S.sub_ver = S.get("sub_ver", 0) + 1
     flash("undo", "ok", f"되돌렸습니다: {u['label']}")
@@ -1404,17 +1408,22 @@ def subtitle_frames(s: float, e: float, text: str, opts: ExportOptions) -> list[
     want = line_layer_id(o, s)
     layer = next((L for L in layer_list(o) if L["id"] == want and L["kind"] == "subs"), None)
     lid, style = (layer["id"], layer["style"]) if layer else ("main", o.style)
+    table, per_key = spans.span_index(o.line_spans)
+    items = per_key.get(line_key(s))
+    if items:                                            # 글자 일부 꾸밈도 그림에 그대로
+        text = spans.mark(text, items)
     out = []
     for c in split_for_reels([(s, e, text)], style.max_chars, style.max_lines):
         t = round((c.start + c.end) / 2, 2)
         key = hashlib.md5(json.dumps([pj.source_video, t, c.text, o.aspect, o.fill, o.hdr_tonemap, o.style.to_dict(),
-                                      lid, o.layers, o.main_effect, layer["style"].color if layer else None,
-                                      o.brightness, o.contrast, o.saturation, o.zoom, o.pan_x, o.pan_y],
+                                      lid, o.layers, o.main_effect, layer["style"].to_dict() if layer else None,
+                                      o.brightness, o.contrast, o.saturation, o.zoom, o.pan_x, o.pan_y,
+                                      table if items else None],
                                      ensure_ascii=False).encode()).hexdigest()[:12]
         png = pj.cache_dir / "style_preview" / f"{key}.png"
         if not png.exists():
             render_style_frame(Path(pj.source_video), t, c.text, png, o, layer_id=lid)
-        out.append((c, png))
+        out.append((type(c)(c.start, c.end, spans.strip(c.text)), png))
     return out
 
 
@@ -1543,11 +1552,15 @@ def subtitle_editor(sel, seg_s, seg_e, plan: Plan, opts: ExportOptions):
         def mark(j):
             k = line_key(seg[j][0])
             who = (SPK_MARK[spk_ids.index(line_spk[k])] if line_spk.get(k) in spk_ids else SPK_MARK[0]) + " " if sps else ""
-            return who + ("◆ " if line_layers.get(k) in sub_layers else "")
+            return who + ("◆ " if line_layers.get(k) in sub_layers else "") \
+                + ("✎ " if clean_override((rclip.get("line_styles") or {}).get(k))
+                   or (rclip.get("line_spans") or {}).get(k) else "")
         left, right, look = st.columns([2, 3, 1.5])
         with left:
             st.caption("자막을 누르면 오른쪽에서 듣고 고칠 수 있습니다. 시간은 **릴스 기준**."
-                       + (" ◆ = 기본이 아닌 레이어" if sub_layers else ""))
+                       + (" ◆ = 기본이 아닌 레이어" if sub_layers else "")
+                       + (" ✎ = 이 자막만 모양·글자 꾸밈을 바꿈 (위 타임라인에서 자막을 골라 🎨)"
+                          if rclip.get("line_styles") or rclip.get("line_spans") else ""))
             with st.container(height=420):
                 st.radio("자막", list(range(len(seg))), key=pick, label_visibility="collapsed", on_change=_sub_picked,
                          format_func=lambda j: mark(j) + f"{plan.view_of_orig(seg[j][0]):5.1f}초 · "
@@ -2275,7 +2288,7 @@ def _move_line_layer(old_s: float, new_s: float):
                 m[new] = m.pop(old)
 
 
-LINE_MAPS = ("line_layers", "line_speakers")         # 자막 줄(시작 시간)마다 고른 레이어·화자
+LINE_MAPS = ("line_layers", "line_speakers", "line_styles", "line_spans")   # 자막 줄(시작 시간)마다 레이어·화자·모양·글자 꾸밈
 
 
 def _carry_line_maps(old_all, new_all):
@@ -2403,12 +2416,190 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
                 st.image(str(png), caption="이 레이어 미리보기 (고정 문구 포함 한 장면)", width=220)
 
 
+def _get_fonts():
+    """자막 템플릿 글꼴 받기 (static/fonts)."""
+    bar = st.progress(0.0, "글꼴 받는 중…")
+    r = fontpack.download(progress=lambda i, n, name: bar.progress(i / max(n, 1), f"글꼴 받는 중… {name}"))
+    bar.empty()
+    cached_fonts.clear()
+    if r["failed"]:
+        flash("tpl", "warn", "받지 못한 글꼴: " + ", ".join(r["failed"]) + " — 인터넷 연결을 확인하고 다시 눌러 주세요.")
+    else:
+        flash("tpl", "ok", f"글꼴 {len(r['ok'])}개를 받았습니다.")
+
+
+def apply_sub_template(sel: str, tid: str):
+    """템플릿 → 메인 = 기본 자막 스타일(이 원본의 모든 릴스), 인트로·포인트 = 이 릴스의 레이어."""
+    pack = sub_templates.load()
+    if tid not in (pack.get("templates") or {}):
+        return
+    clip = _clip_of(sel)
+    push_undo(f"템플릿 {tid} 넣기", sel)
+    fonts = {f["name"]: f for f in cached_fonts(False)}
+    had = any(L.get("template") for L in clip.get("layers") or [])
+    if not had:                                          # 템플릿 빼기로 되돌릴 기본 자막 스타일
+        clip["template_prev_style"] = dict(pj.subtitle_style or current_style().to_dict())
+    title = ((clip.get("thumbnail") or {}).get("text") or "").strip()
+    main, intro, point = sub_templates.template_layers(pack, tid, fonts, clip.get("template_prev_style") or {},
+                                                       clip.get("layers") or [], title)
+    for L in (intro, point):
+        if L["id"]:
+            S[f"ly_{L['id']}_restore"] = True             # 같은 레이어를 새 모양으로 → 입력칸을 새 값으로
+        else:
+            L["id"] = uuid.uuid4().hex[:6]
+    clip["layers"] = [L for L in clip.get("layers") or [] if not L.get("template")] + [intro, point]
+    clip["template"] = tid
+    eff = pack["templates"][tid]["main"].get("effect")
+    if eff:                                              # 메인 자막 효과도 템플릿대로
+        clip["main_effect"] = eff
+        S[f"ly_main_effect_{sel}"] = eff
+    pj.subtitle_style = main
+    S.sty_restore = True
+    S.ly_open = intro["id"]
+    S.pop("preview", None)
+    save()
+    undo_done()
+    subs = sub_templates.substituted(pack, tid, fonts)
+    msg = (f"템플릿 {tid} '{pack['templates'][tid].get('name', '')}'을 넣었습니다. 메인 = 기본 자막, 📌 인트로 = 위쪽 고정 문구, "
+           "🅰️ 포인트 = 자막 편집에서 줄마다 '이 자막의 레이어'로 고르세요.")
+    if subs:
+        msg += " 대신 쓴 글꼴: " + ", ".join(f"{a} → {b}" for a, b in subs) + " (원래 글꼴을 설치하면 다시 넣을 때 그것을 씁니다)."
+    flash("tpl", "ok", msg)
+
+
+def remove_sub_template(sel: str):
+    clip = _clip_of(sel)
+    push_undo("템플릿 빼기", sel)
+    clip["layers"] = [L for L in clip.get("layers") or [] if not L.get("template")]
+    prev = clip.pop("template_prev_style", None)
+    clip.pop("template", None)
+    if prev:
+        pj.subtitle_style = prev
+        S.sty_restore = True
+    S.pop("preview", None)
+    save()
+    undo_done()
+    flash("tpl", "ok", "템플릿을 뺐습니다 (인트로·포인트 레이어를 지우고 기본 자막 스타일을 넣기 전으로).")
+
+
+def _save_current_as_template(sel: str):
+    """지금 릴스의 모양(기본 자막 + 인트로·포인트 레이어)을 새 템플릿으로 저장."""
+    clip = _clip_of(sel)
+    name = S.get(f"tpl_new_name_{sel}", "").strip()
+    entry = sub_templates.from_current(name, pj.subtitle_style or current_style().to_dict(), clip.get("layers") or [],
+                                       clip.get("main_effect", "none"))
+    pack, tid = sub_templates.add(sub_templates.load() or {"title": "자막 템플릿"}, entry)
+    try:
+        path = sub_templates.save(pack)
+    except OSError as e:
+        flash("tpl", "error", f"템플릿 파일을 저장하지 못했습니다: {e}")
+        return
+    S[f"tpl_pick_{sel}"], S[f"tpl_new_name_{sel}"] = tid, ""
+    flash("tpl", "ok", f"지금 모양을 템플릿 {tid} '{entry['name']}'로 저장했습니다 ({path.name}).")
+
+
+def _delete_template(sel: str, tid: str):
+    pack = sub_templates.load()
+    if tid not in (pack.get("templates") or {}):
+        return
+    name = pack["templates"][tid].get("name", "")
+    sub_templates.save(sub_templates.remove(pack, tid))
+    S.pop(f"tpl_pick_{sel}", None)
+    flash("tpl", "ok", f"템플릿 {tid} '{name}'를 지웠습니다 (이미 넣은 릴스의 모양은 그대로).")
+
+
+def _import_templates(sel: str, up):
+    try:
+        incoming = json.loads(up.getvalue().decode("utf-8-sig"))
+        pack, n = sub_templates.merge(sub_templates.load(), incoming)
+        path = sub_templates.save(pack)
+    except (ValueError, UnicodeDecodeError, OSError) as e:
+        flash("tpl", "error", f"템플릿 파일을 가져오지 못했습니다: {e}")
+        return
+    cached_fonts.clear()
+    flash("tpl", "ok", f"템플릿 {n}개를 가져왔습니다 ({path.name}). 새 글꼴이 있으면 '⬇️ 템플릿 글꼴 받기'를 누르세요.")
+
+
+def template_panel(sel: str, clip: dict):
+    """자막 템플릿 (작업 폴더의 subtitle_templates.json): 인트로 / 메인 / 포인트를 한 번에 넣기, 지금 모양을 템플릿으로 저장,
+    다른 템플릿 파일 가져오기."""
+    pack = sub_templates.load()
+    T = pack.get("templates") or {}
+    title = pack.get("title") or "자막 템플릿"
+    with st.expander(f"🎨 {title} (인트로 · 메인 · 포인트 한 번에)", expanded=bool(T) and not clip.get("template")):
+        if T and fontpack.missing(pack=pack):
+            st.info("템플릿 글꼴 중 아직 받지 않은 것이 있습니다. 받으면 이 프로그램 안에서만 씁니다 (윈도우에 설치하지 않음).")
+            if st.button("⬇️ 템플릿 글꼴 받기", key=f"tpl_fonts_{sel}"):
+                _get_fonts()
+                st.rerun()
+        pk = f"tpl_pick_{sel}"
+        if T:
+            if S.get(pk) not in T:
+                S[pk] = clip.get("template") if clip.get("template") in T else next(iter(T))
+            no_install = set(pack.get("no_install") or [])
+            a, b, c = st.columns([3, 1, 1], vertical_alignment="bottom")
+            a.selectbox("템플릿", list(T), key=pk, format_func=lambda i: f"{i} · {T[i].get('name', '')}"
+                        + (" (설치 없이 캡컷에서도 됨)" if i in no_install else ""))
+            tid = S[pk]
+            b.button("넣기", key=f"tpl_apply_{sel}", type="primary", width="stretch", on_click=apply_sub_template,
+                     args=(sel, tid), help="기본 자막 스타일을 '메인'으로 바꾸고, 이 릴스에 인트로·포인트 레이어를 넣습니다. "
+                                          "다른 템플릿을 넣으면 인트로 문구와 줄마다 고른 포인트는 그대로 두고 모양만 바뀝니다.")
+            c.button("템플릿 빼기", key=f"tpl_remove_{sel}", width="stretch", on_click=remove_sub_template, args=(sel,),
+                     disabled=not clip.get("template"))
+            t = T[tid]
+            if t.get("desc"):
+                st.caption(t["desc"])
+            fonts = {f["name"]: f for f in cached_fonts(False)}
+            manual = sub_templates.manual_missing(pack, tid, fonts)
+            if manual:
+                st.warning("이 템플릿의 글꼴 중 **직접 받아야 하는 것**이 있습니다: "
+                           + ", ".join(f"[{label}]({url})" for label, url in manual)
+                           + " — 받은 글꼴을 더블클릭해 **설치**하고 프로그램을 다시 켠 뒤 템플릿을 다시 넣으세요. "
+                             "그 전에는 비슷한 글꼴로 대신합니다.")
+            for r, label in sub_templates.ROLES.items():
+                x = t[r]
+                used = sub_templates.resolve_font(pack, x["font"], fonts)
+                font = x["font"] + (f" → {used} (대신)" if used != sub_templates.font_name(pack, x["font"]) else "")
+                look = f"배경 {x['box']}" if x.get("box") else (f"획 {x['stroke']}" if x.get("stroke") else "획 없음")
+                look += f" · 그림자 {x['shadow']}%" if x.get("shadow") else ""
+                look += f" · {EFFECTS.get(x['effect'], x['effect'])}" if x.get("effect") else ""
+                st.markdown(f"<span style='display:inline-block;width:14px;height:14px;border-radius:3px;"
+                            f"vertical-align:middle;background:{x['color']};border:1px solid #888'></span> **{label}** — "
+                            f"{font} · 캡컷 크기 {x['size']} · {look}", unsafe_allow_html=True)
+            st.caption("크기는 캡컷 숫자를 이 프로그램 크기로 바꾼 값이고, 넣은 뒤 레이어·자막 스타일에서 고칠 수 있습니다.")
+        else:
+            st.caption("아직 템플릿이 없습니다. 지금 모양을 저장하거나 템플릿 파일(.json)을 가져오세요.")
+        st.markdown("**템플릿 만들기 · 가져오기**")
+        n1, n2 = st.columns([3, 2], vertical_alignment="bottom")
+        n1.text_input("새 템플릿 이름", key=f"tpl_new_name_{sel}", placeholder="예: 내 정보형 자막",
+                      help="지금 기본 자막 스타일(메인) + 인트로 레이어(고정 문구) + 포인트 레이어(자막 스타일 레이어)의 "
+                           "글꼴·크기·색·테두리·박스·그림자·위치·효과를 템플릿으로 저장합니다.")
+        n2.button("💾 지금 모양을 템플릿으로 저장", key=f"tpl_save_{sel}", width="stretch",
+                  on_click=_save_current_as_template, args=(sel,))
+        i1, i2 = st.columns([3, 2], vertical_alignment="bottom")
+        up = i1.file_uploader("템플릿 파일 가져오기 (.json)", type=["json"], key=f"tpl_upload_{sel}",
+                              help="다른 PC·다른 사람이 만든 자막 템플릿 파일을 지금 템플릿에 더합니다 (같은 번호는 새 번호로).")
+        if up is not None and S.get(f"tpl_uploaded_{sel}") != up.file_id:
+            S[f"tpl_uploaded_{sel}"] = up.file_id
+            _import_templates(sel, up)
+            st.rerun()
+        if T:
+            i2.button(f"🗑 템플릿 {S[pk]} 지우기", key=f"tpl_del_{sel}", width="stretch",
+                      on_click=_delete_template, args=(sel, S[pk]),
+                      help="템플릿 목록에서만 지웁니다. 이미 넣은 릴스의 모양은 그대로입니다.")
+        path = sub_templates.template_file()
+        if path:
+            st.caption(f"템플릿 파일: `{path}` (git에 올리지 않음)")
+        show_flash("tpl")
+
+
 def layers_panel(sel: str, clip: dict, o: ExportOptions, seg_s: float, seg_e: float, in_seg):
     """자막 레이어 목록·추가. o: 지금 영상 옵션(기본 자막 스타일 포함)."""
     st.subheader("자막 레이어")
     st.caption("기본 자막 말고도 **모양이 다른 자막 레이어**를 만들어 자막 줄마다 고르거나(아래 자막 편집), "
                "**영상 내내 떠 있는 문구**(예: 썸네일 제목을 화면 위쪽에)를 넣을 수 있습니다. "
                "레이어마다 폰트·크기·색·위치·효과를 따로 정합니다. 이 릴스에만 적용됩니다.")
+    template_panel(sel, clip)
     me_key = f"ly_main_effect_{sel}"
     S.setdefault(me_key, clip.get("main_effect", "none"))
     m1, m2, m3, m4 = st.columns(4, vertical_alignment="bottom")
@@ -2616,12 +2807,90 @@ def _find_sub(allsubs, i, orig):
 
 TL_LABELS = {"sub_update": "자막 고치기", "subs_times": "자막 경계 옮기기", "sub_split": "자막 나누기", "sub_delete": "자막 삭제", "sub_add": "자막 추가",
              "sub_merge": "자막 합치기", "sub_speaker": "자막 화자 바꾸기", "sub_layer": "자막 모양 바꾸기",
+             "sub_style": "이 자막만 모양 바꾸기", "sub_style_push": "트랙 스타일에 반영", "sub_style_layer": "새 자막 스타일 레이어",
+             "sub_span": "글자 꾸미기", "sub_span_del": "글자 꾸밈 지우기",
              "keeps": "영상 조각 다듬기", "seg": "구간 시작·끝 바꾸기"}
 
 
 def _set_seg(sel: str, clip: dict, a: float, b: float):
     clip["start"], clip["end"] = round(a, 3), round(b, 3)
     S[f"s_{sel}"], S[f"e_{sel}"] = float(clip["start"]), float(clip["end"])   # 입력칸도 같이 (그리기 전이라 넣을 수 있다)
+
+
+def _line_span_event(clip: dict, op: str, k: str, text: str, ev: dict):
+    """자막 한 줄 안의 글자 일부 꾸미기 (프리미어에서 글자를 골라 색·글꼴 바꾸기). 같은 글자를 다시 꾸미면 덮어쓴다."""
+    m = clip.setdefault("line_spans", {})
+    items = list(m.get(k) or [])
+    if op == "sub_span_del":
+        j = int(ev.get("j", -1))
+        if 0 <= j < len(items):
+            items.pop(j)
+    else:
+        t, n = str(ev.get("t") or ""), int(ev.get("n") or 0)
+        if not t.strip() or spans.find(text, t, n) < 0:
+            return
+        style = spans.clean_style(ev.get("style"))
+        if "font_name" in style:                         # 글꼴 이름 → 이 PC의 글꼴 파일
+            f = next((x for x in cached_fonts(False) if x["name"] == style["font_name"]), None)
+            style["font_file"] = f["file"] if f else None
+        old = next((x for x in items if x.get("t") == t and int(x.get("n") or 0) == n), None)
+        if old:
+            old["style"] = {**(old.get("style") or {}), **style}
+        else:
+            a = spans.find(text, t, n)                   # 겹치는 꾸밈은 지우고 새로
+            items = [x for x in items if not (spans.find(text, x.get("t", ""), int(x.get("n") or 0)) < a + len(t)
+                                              and spans.find(text, x.get("t", ""), int(x.get("n") or 0))
+                                              + len(x.get("t", "")) > a)]
+            items.append({"t": t, "n": n, "style": style})
+    if items:
+        m[k] = items
+    else:
+        m.pop(k, None)
+
+
+def _line_style_event(sel: str, clip: dict, op: str, k: str, style: dict | None):
+    """자막 한 줄의 모양 (프리미어의 캡션 스타일): 이 줄만 바꾸기 / 트랙 스타일에 반영 / 새 자막 스타일 레이어로."""
+    m = clip.setdefault("line_styles", {})
+    if op == "sub_style":
+        if style is None:                                # 트랙 스타일로 되돌리기
+            m.pop(k, None)
+            return
+        cur = {**(m.get(k) or {}), **clean_override(style)}
+        if "font_name" in style:                         # 글꼴 이름 → 이 PC의 글꼴 파일
+            f = next((x for x in cached_fonts(False) if x["name"] == style["font_name"]), None)
+            cur["font_file"] = f["file"] if f else None
+        m[k] = cur
+        return
+    ov = clean_override(m.get(k))
+    if not ov:
+        return
+    lid = (clip.get("line_layers") or {}).get(k)
+    L = next((x for x in clip.get("layers") or [] if x["id"] == lid and x.get("kind") == "subs"), None) if lid else None
+    eff = ov.pop("effect", None)
+    if op == "sub_style_push":                            # 이 줄의 모양을 트랙 스타일(레이어 또는 기본 자막)에 반영
+        if L:
+            L["style"] = {**(L.get("style") or {}), **ov}
+            if eff:
+                L["effect"] = eff
+            S[f"ly_{L['id']}_restore"] = True
+        else:
+            pj.subtitle_style = {**(pj.subtitle_style or {}), **ov}
+            S.sty_restore = True
+            if eff:
+                clip["main_effect"] = eff
+                S[f"ly_main_effect_{sel}"] = eff
+        same = clean_override(m.get(k))                  # 같은 트랙에서 똑같이 바꾼 줄들도 이제 트랙 스타일 그대로
+        for kk in [kk for kk, v in m.items() if clean_override(v) == same
+                   and (clip.get("line_layers") or {}).get(kk) == lid]:
+            m.pop(kk, None)
+        return
+    base = dict(L.get("style") or {}) if L else dict(pj.subtitle_style or {})
+    n = len(_sub_layers(clip)) + 1
+    new = {"id": uuid.uuid4().hex[:6], "kind": "subs", "name": f"자막 스타일 {n}", "enabled": True,
+           "effect": eff or (L.get("effect", "none") if L else clip.get("main_effect", "none")), "style": {**base, **ov}}
+    clip.setdefault("layers", []).append(new)
+    clip.setdefault("line_layers", {})[k] = new["id"]
+    m.pop(k, None)
 
 
 def apply_timeline_event(sel: str, clip: dict, ev: dict):
@@ -2708,6 +2977,12 @@ def apply_timeline_event(sel: str, clip: dict, ev: dict):
             else:
                 m.pop(k, None)
             new_all = allsubs
+        elif op in ("sub_style", "sub_style_push", "sub_style_layer"):
+            _line_style_event(sel, clip, op, line_key(allsubs[i][0]), ev.get("style"))
+            new_all = allsubs
+        elif op in ("sub_span", "sub_span_del"):
+            _line_span_event(clip, op, line_key(allsubs[i][0]), allsubs[i][2], ev)
+            new_all = allsubs
         pj.set_subtitles(new_all)
         _carry_line_maps(allsubs, active_subs())
         save()
@@ -2749,7 +3024,7 @@ def timeline_editor(sel: str, clip: dict, seg_s: float, seg_e: float, plan: Plan
     if note:
         st.info(note)
     allsubs = sorted(active_subs(), key=lambda x: (x[0], x[1]))
-    events = clip_events(allsubs, plan, opts, ending)
+    events = clip_events(allsubs, plan, opts, ending, marks=True)
     u = undo_top()
     data = tlv.payload(seg=(seg_s, seg_e), prange=prange, plan=plan, o=opts, subs=allsubs, events=events, clip=clip,
                        speakers=clip.get("speakers") or [], sub_layers=_sub_layers(clip), curve=curve,
@@ -2757,7 +3032,8 @@ def timeline_editor(sel: str, clip: dict, seg_s: float, seg_e: float, plan: Plan
                        video_url=video, keeps_explicit=clip_cut_mode(clip) is CutMode.CAPCUT,
                        undo_label=u["label"] if u else None,
                        ending_len=ending.length if ending.active and ending.mode == "append" else 0.0,
-                       keeps=clip.get("keeps") if clip_cut_mode(clip) is CutMode.CAPCUT else None)
+                       keeps=clip.get("keeps") if clip_cut_mode(clip) is CutMode.CAPCUT else None,
+                       font_list=cached_fonts(True))
     data["focus"] = S.pop("tl_focus", None)
     ev = _timeline(data=data, key=f"tl_{sel}", default=None)
     if ev and ev.get("nonce") and ev["nonce"] != S.get("tl_nonce"):
@@ -2863,7 +3139,8 @@ def page_edit():
         layers_panel(sel, clip, base_opts, seg_s, seg_e, in_seg)
     opts = replace(base_opts, layers=clip.get("layers") or [], main_effect=clip.get("main_effect", "none"),
                    line_layers=clip.get("line_layers") or {}, speakers=clip.get("speakers") or [],
-                   line_speakers=clip.get("line_speakers") or {})
+                   line_speakers=clip.get("line_speakers") or {}, line_styles=clip.get("line_styles") or {},
+                   line_spans=clip.get("line_spans") or {})
     if panel == "subs":
         subtitle_editor(sel, seg_s, seg_e, plan, opts)
     if panel == "tempo":
@@ -2930,7 +3207,9 @@ def export_panel(sel, clip, seg_s, seg_e, cuts, plan, opts, style, ending, inser
         key_src = json.dumps([seg_s, seg_e, cuts, subs_t, aspect, fill, burn, style.to_dict(), plan.speed, hdr_mode,
                               grade, frame, clip.get("inserts"), clip.get("overlays"), clip.get("ending"),
                               clip.get("layers"), clip.get("line_layers"), clip.get("main_effect"),
-                              clip.get("speakers"), clip.get("line_speakers")], ensure_ascii=False)
+                              clip.get("speakers"), clip.get("line_speakers"), clip.get("line_styles"),
+                              clip.get("line_spans")],
+                             ensure_ascii=False)
         pkey = hashlib.md5(key_src.encode()).hexdigest()[:10]
         prev_path = pj.cache_dir / "preview" / f"{pkey}.mp4"
         if st.button("미리보기 만들기 (저해상도)", width="stretch"):
@@ -3013,25 +3292,20 @@ def _cc_apply(sel: str):
     seg_s, seg_e = r["seg"]
     # 자막: 이 구간 줄을 캡컷 줄로 바꾸고, 줄마다 고른 레이어는 같은 자리의 옛 줄에서 이어받는다
     new_all, old_in = replace_subtitles(active_subs(), r["subs"], seg_s, seg_e)
-    ll = clip.get("line_layers") or {}
     gone = {line_key(x[0]) for x in old_in}
-    new_ll = {k: v for k, v in ll.items() if k not in gone}
-    for a, b, _ in r["subs"]:
-        old = next((x for x in old_in if x[0] <= (a + b) / 2 <= x[1] and ll.get(line_key(x[0]))), None)
-        if old:
-            new_ll[line_key(round(a, 3))] = ll[line_key(old[0])]
-    ls = clip.get("line_speakers") or {}
-    new_ls = {k: v for k, v in ls.items() if k not in gone}
-    for a, b, _ in r["subs"]:
-        old = next((x for x in old_in if x[0] <= (a + b) / 2 <= x[1] and ls.get(line_key(x[0]))), None)
-        if old:
-            new_ls[line_key(round(a, 3))] = ls[line_key(old[0])]
-    clip["line_speakers"] = new_ls
+    for name in LINE_MAPS:                               # 레이어·화자·바꾼 모양
+        m = clip.get(name) or {}
+        new_m = {k: v for k, v in m.items() if k not in gone}
+        for a, b, _ in r["subs"]:
+            old = next((x for x in old_in if x[0] <= (a + b) / 2 <= x[1] and m.get(line_key(x[0]))), None)
+            if old:
+                new_m[line_key(round(a, 3))] = m[line_key(old[0])]
+        clip[name] = new_m
     p.set_subtitles(new_all)
     clipstate.use_capcut_keeps(clip, r["keeps"])
     clip.update(start=round(seg_s, 3), end=round(seg_e, 3), speed=r["speed"],
                 inserts=[x.to_dict() for x in r["inserts"]], overlays=[x.to_dict() for x in r["overlays"]],
-                line_layers=new_ll, capcut_import={"draft": res["name"], "time": round(time.time(), 1)})
+                capcut_import={"draft": res["name"], "time": round(time.time(), 1)})
     # 고정 문구: 같은 레이어(트랙 이름·같은 글자·하나뿐인 문구)를 찾아 글자만 바꾸고, 없으면 새로 만든다
     layers = clip.setdefault("layers", [])
     texts, used = [L for L in layers if L.get("kind") == "text"], set()
@@ -3048,7 +3322,8 @@ def _cc_apply(sel: str):
             L["enabled"] = True
         else:
             base = current_style().to_dict()
-            pos, size = text_position(f["y"], f["size"], base["size"], f["text"].count("\n") + 1)
+            pos, size = text_position(f["y"], f["size"], base["size"], f["text"].count("\n") + 1,
+                                      base.get("font_file"))
             layers.append({"id": uuid.uuid4().hex[:6], "kind": "text", "name": "캡컷에서 가져온 문구",
                            "text": _bars(f["text"]), "highlight": "#FFE400", "start": when[0],
                            "end": when[1], "effect": "none", "enabled": True,

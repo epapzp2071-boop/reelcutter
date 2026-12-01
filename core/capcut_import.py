@@ -254,9 +254,11 @@ def cuts_of_keeps(keeps, seg_s: float, seg_e: float) -> list[tuple]:
     return [(a, b) for a, b in out if b > a]
 
 
-def text_position(y: float, size: float | None, base_size: float, lines: int = 1) -> tuple[float, float]:
+def text_position(y: float, size: float | None, base_size: float, lines: int = 1,
+                  font_file=None) -> tuple[float, float]:
     """캡컷 글자 위치(transform_y)·크기 → 우리 스타일 (position %, size px). capcut_export.text_params의 반대."""
-    px = (size * 12) if size else base_size
+    from core.style import cc_to_px
+    px = cc_to_px(size, font_file) if size else base_size
     center = (y + 1) / 2                                # 화면 아래에서부터 비율
     pos = (center - lines * px / 1920 * 1.25 / 2) * 100
     return round(min(95.0, max(0.0, pos)), 1), int(min(260, max(30, round(px))))   # 레이어 글자 크기 범위

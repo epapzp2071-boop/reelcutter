@@ -1,12 +1,14 @@
 """구간 자르기 + 무음·직접 컷 + 끼워넣기 + 화면 덮기 + 9:16 + 자막. 한 번의 ffmpeg 재인코딩으로 끝낸다 (-c copy 금지).
 자막은 스타일을 담은 ASS 파일을 작업 폴더에 영문 이름으로 만들어 상대 경로로 넘긴다 (Windows 경로 이스케이프 회피)."""
+import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-from core import ffmpeg_utils
+from core import ffmpeg_utils, spans
 from core.compose import Ending, Insert, Overlay, Plan, is_image
 from core.style import SubtitleStyle, build_ass_layers, play_res, title_markup
 from core.subtitles import split_for_reels, write_srt
@@ -45,6 +47,10 @@ class ExportOptions:
     saturation: float = 0.0
     speakers: list = field(default_factory=list)
     line_speakers: dict = field(default_factory=dict)  # {line_key(원본 시작): 화자 id} — 없으면 첫 화자
+    # 자막 줄마다 바꾼 모양 (프리미어의 '캡션 스타일 덮어쓰기'): {line_key: {스타일 일부…, "effect": 효과}} — 트랙 스타일 위에 덮는다
+    line_styles: dict = field(default_factory=dict)
+    # 자막 줄 안의 글자 일부만 꾸미기: {line_key: [{"t", "n", "style"}]} (core.spans)
+    line_spans: dict = field(default_factory=dict)
 
 
 def to_sdr(info: dict, o: ExportOptions) -> str:
@@ -112,9 +118,8 @@ def speaker_layer(speaker_id: str) -> str:
     return f"main~{speaker_id}"
 
 
-def line_layer_id(o: ExportOptions, start: float) -> str:
-    """자막 줄(원본 시작 시간)에 쓸 레이어 id: 고른 자막 레이어 > 화자 색 > 기본 자막."""
-    k = line_key(start)
+def _base_layer_id(o: ExportOptions, k: str) -> str:
+    """자막 줄(키)의 트랙 스타일: 고른 자막 레이어 > 화자 색 > 기본 자막."""
     lid = (o.line_layers or {}).get(k)
     if lid and lid != "main":
         return lid
@@ -122,6 +127,40 @@ def line_layer_id(o: ExportOptions, start: float) -> str:
         sid = (o.line_speakers or {}).get(k) or o.speakers[0]["id"]
         return speaker_layer(sid)
     return "main"
+
+
+STYLE_FIELDS = {f.name for f in fields(SubtitleStyle)}
+
+
+def clean_override(ov: dict | None) -> dict:
+    """줄마다 바꾼 모양에서 쓸 수 있는 값만 (스타일 칸 + 효과)."""
+    return {k: v for k, v in (ov or {}).items() if k in STYLE_FIELDS or k == "effect"}
+
+
+def override_id(base: str, ov: dict) -> str:
+    """트랙 스타일 + 줄마다 바꾼 모양 → 따로 만든 레이어 id (같은 모양이면 같은 id)."""
+    h = hashlib.md5(json.dumps(clean_override(ov), sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:8]
+    return f"{base}~s{h}"
+
+
+def _track_ids(o: ExportOptions) -> set:
+    ids = {"main"}
+    ids |= {speaker_layer(sp["id"]) for sp in o.speakers or []
+            if sp.get("color") and sp["color"].upper() != o.style.color.upper()}
+    ids |= {L["id"] for L in o.layers or [] if L.get("enabled", True) and L.get("kind", "subs") == "subs"}
+    return ids
+
+
+def line_layer_id(o: ExportOptions, start: float, _ids: set | None = None) -> str:
+    """자막 줄(원본 시작 시간)에 쓸 레이어 id: 고른 자막 레이어 > 화자 색 > 기본 자막. 이 줄만 바꾼 모양이 있으면
+    그 위에 덮은 따로 만든 레이어."""
+    k = line_key(start)
+    base = _base_layer_id(o, k)
+    ov = clean_override((o.line_styles or {}).get(k))
+    if not ov:
+        return base
+    ids = _ids if _ids is not None else _track_ids(o)
+    return override_id(base if base in ids else "main", ov)
 
 
 def layer_list(o: ExportOptions) -> list[dict]:
@@ -138,19 +177,40 @@ def layer_list(o: ExportOptions) -> list[dict]:
                     "effect": L.get("effect", "none"), "raw": text, "z": (20 if text else 1) + i,
                     "text": L.get("text", ""), "highlight": L.get("highlight", "#FFE400"),
                     "start": L.get("start"), "end": L.get("end")})
+    by_id = {L["id"]: L for L in out}
+    for k, ov in (o.line_styles or {}).items():           # 줄마다 바꾼 모양 → 트랙 스타일을 덮은 레이어
+        ov = clean_override(ov)
+        if not ov:
+            continue
+        base = _base_layer_id(o, k)
+        base = base if base in by_id and by_id[base]["kind"] == "subs" else "main"
+        oid = override_id(base, ov)
+        if oid in by_id:
+            continue
+        B = by_id[base]
+        st = SubtitleStyle.from_dict({**B["style"].to_dict(), **{f: v for f, v in ov.items() if f != "effect"}})
+        L = {**B, "id": oid, "style": st, "effect": ov.get("effect", B["effect"])}
+        out.append(L)
+        by_id[oid] = L
     return out
 
 
-def clip_events(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None):
+def clip_events(subs, plan: Plan, o: ExportOptions, ending: Ending | None = None, marks: bool = False):
     """구간 자막 + 고정 문구: [(s, e, text, layer_id)] 최종 영상 시간(배속·엔딩 적용 후).
     자막 줄마다 지정한 레이어(o.line_layers)의 스타일로 줄을 나눈다. 고정 문구 text는 강조 표시(*·|)가 남은 원문."""
     layers = layer_list(o)
     styles = {L["id"]: L["style"] for L in layers}
     sub_ids = {L["id"] for L in layers if L["kind"] == "subs"}
     groups: dict[str, list] = {}
+    ids = _track_ids(o)
+    per_key = spans.span_index(o.line_spans)[1] if marks and o.line_spans else {}
     for row in subs:
-        lid = line_layer_id(o, row[0])
-        groups.setdefault(lid if lid in sub_ids else "main", []).append(tuple(row[:3]))
+        lid = line_layer_id(o, row[0], ids)
+        row = tuple(row[:3])
+        items = per_key.get(line_key(row[0]))
+        if items:                                        # 글자 일부 꾸밈 표시 (ASS·타임라인 화면용, marks=True일 때만)
+            row = (row[0], row[1], spans.mark(row[2], items))
+        groups.setdefault(lid if lid in sub_ids else "main", []).append(row)
     sp = o.speed or 1.0                                  # 배속이면 최종 영상 시간 = 릴스 시간 / 배속
     events = []
     for lid, rows in groups.items():
@@ -375,9 +435,10 @@ def _prepare_subs(work: Path, events, o: ExportOptions, info: dict):
         L = by_id.get(ev[3] if len(ev) > 3 else "main", by_id["main"])
         text = title_markup(ev[2], L["style"], L["highlight"]) if L["raw"] else ev[2]   # 고정 문구: *강조*·| 줄바꿈
         rows.append((ev[0], ev[1], text, L["id"]))
-    (work / SUB_FILE).write_text(build_ass_layers(rows, layers, pw, ph), encoding="utf-8")
-    fonts = list(dict.fromkeys(L["style"].font_file for L in layers
-                               if L["style"].font_file and Path(L["style"].font_file).is_file()))
+    table = spans.span_index(o.line_spans)[0]
+    (work / SUB_FILE).write_text(build_ass_layers(rows, layers, pw, ph, spans=table), encoding="utf-8")
+    fonts = list(dict.fromkeys([L["style"].font_file for L in layers] + [x.get("font_file") for x in table]))
+    fonts = [f for f in fonts if f and Path(f).is_file()]
     if not fonts:
         return SUB_FILE, None
     (work / FONT_DIR).mkdir(exist_ok=True)
@@ -449,9 +510,9 @@ def export_clip(src: Path, seg_s: float, seg_e: float, cuts, subs, out_mp4: Path
         total = ending.window(total)[1]
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    events = clip_events(subs or [], plan, o, ending)
+    events = clip_events(subs or [], plan, o, ending, marks=True)
     text_ids = {L["id"] for L in layer_list(o) if L["kind"] == "text"}
-    out_srt = write_srt([(a, b, t) for a, b, t, lid in events if lid not in text_ids],   # SRT는 말 자막만
+    out_srt = write_srt([(a, b, spans.strip(t)) for a, b, t, lid in events if lid not in text_ids],   # SRT는 말 자막만
                         out_mp4.with_suffix(".srt"))
 
     with tempfile.TemporaryDirectory(prefix="reelcutter_") as work:

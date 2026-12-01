@@ -129,8 +129,9 @@ def test_helpers():
     assert keep_markup("원래 문구", "바뀐 문구") is None
     assert snap_speed(1.306) == 1.3 and snap_speed(1.0) == 1.0
     from core.capcut_export import text_params
-    y = text_params(SubtitleStyle(position=20.0, size=72), 1080, 1920)["clip_settings"].transform_y
-    assert text_position(y, 6.0, 100) == (20.0, 72)                # 캡컷으로 보낸 위치를 그대로 되찾는다
+    p = text_params(SubtitleStyle(position=20.0, size=72), 1080, 1920)
+    y, cc = p["clip_settings"].transform_y, p["style"].size
+    assert text_position(y, cc, 100) == (20.0, 72)                 # 캡컷으로 보낸 위치·크기를 그대로 되찾는다
     allsubs = [(0.0, 1.0, "앞"), (10.0, 11.0, "안"), (12.0, 13.0, "안2"), (30.0, 31.0, "뒤")]
     new, old = replace_subtitles(allsubs, [(10.5, 11.5, "새")], 9.0, 20.0)
     assert [x[2] for x in new] == ["앞", "새", "뒤"] and len(old) == 2

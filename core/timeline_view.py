@@ -6,9 +6,13 @@ import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import quote
 
+from core import spans
 from core.compose import Plan
-from core.export import ExportOptions, export_clip, layer_list, line_layer_id, line_key, preview_options
+from core.style import EFFECTS, FONT_DIR
+from core.export import (ExportOptions, clean_override, export_clip, layer_list, line_layer_id, line_key,
+                         preview_options)
 
 PROXY_MARGIN = 10.0        # 구간 앞뒤 여유 (초) — 타임라인에서 시작·끝을 이만큼 늘일 수 있다
 PROXY_W, PROXY_H = 360, 640
@@ -106,14 +110,20 @@ def sanitize_keeps(keeps, lo: float, hi: float) -> list[list[float]]:
 
 def payload(*, seg, prange, plan: Plan, o: ExportOptions, subs, events, clip: dict, speakers: list, sub_layers: list,
             curve, speech_db: float, video_url: str | None, keeps_explicit: bool, undo_label: str | None,
-            ending_len: float = 0.0, keeps=None) -> dict:
+            ending_len: float = 0.0, keeps=None, font_list=None) -> dict:
     """타임라인 컴포넌트에 넘길 데이터 (JSON). subs: 전체 자막 [(s, e, text)] (원본 기준, 정렬).
     keeps: 직접 다듬은 남길 구간(맞닿은 조각도 따로) — 없으면 plan.keeps (컷으로 계산, 맞닿으면 하나로 합쳐짐)."""
     a, b = prange
     styles = {}
     for L in layer_list(o):
         stl = L["style"].to_dict()
-        styles[L["id"]] = {**stl, "raw": bool(L.get("raw")), "highlight": L.get("highlight", "#FFE400"), "kind": L["kind"]}
+        styles[L["id"]] = {**stl, "raw": bool(L.get("raw")), "highlight": L.get("highlight", "#FFE400"), "kind": L["kind"],
+                           "effect": L.get("effect") or "none"}
+    fonts = {}                                          # 앱이 받은 글꼴 → 미리보기 화면이 직접 불러올 주소
+    for st_ in styles.values():
+        ff = st_.get("font_file")
+        if ff and Path(ff).parent.resolve() == FONT_DIR.resolve():
+            fonts[st_["font_name"]] = f"/app/static/fonts/{quote(Path(ff).name)}"
     sp_ids = {s["id"]: s for s in speakers or []}
     sub_rows = []
     for i, (s, e, t) in enumerate(subs):
@@ -123,6 +133,9 @@ def payload(*, seg, prange, plan: Plan, o: ExportOptions, subs, events, clip: di
         sub_rows.append({"i": i, "s": round(float(s), 3), "e": round(float(e), 3), "text": t,
                          "speaker": (clip.get("line_speakers") or {}).get(k) if sp_ids else None,
                          "layer": (clip.get("line_layers") or {}).get(k),
+                         "ov": clean_override((clip.get("line_styles") or {}).get(k)) or None,
+                         "spans": [{"t": x.get("t"), "n": x.get("n", 0), "style": spans.clean_style(x.get("style"))}
+                                   for x in (clip.get("line_spans") or {}).get(k) or []],
                          "look": line_layer_id(o, s)})
     texts = [{"id": L["id"], "name": L.get("name") or "고정 문구", "start": L.get("start"), "end": L.get("end"),
               "on": L.get("enabled", True)} for L in clip.get("layers") or [] if L.get("kind") == "text"]
@@ -142,5 +155,8 @@ def payload(*, seg, prange, plan: Plan, o: ExportOptions, subs, events, clip: di
         "inserts": [{"at": x.get("at"), "len": x.get("length"), "name": Path(x.get("file", "")).name}
                     for x in clip.get("inserts") or []],
         "wave": waveform(curve, a, b), "wave_step": WAVE_STEP, "speech_db": round(float(speech_db), 1),
-        "aspect": o.aspect, "video": video_url, "undo": undo_label,
+        "aspect": o.aspect, "video": video_url, "undo": undo_label, "fonts": fonts,
+        "font_list": [{"name": f["name"], "label": f.get("label") or f["name"]} for f in font_list or []],
+        "effects": EFFECTS,
+        "span_styles": spans.span_index(o.line_spans)[0],
     }

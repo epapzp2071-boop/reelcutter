@@ -496,3 +496,25 @@ class ManualProvider:
 - 레이아웃: 위 구간·상태 → `tl_box`(타임라인, 아래 값이 다 정해진 뒤 채움) → `edit_panel` 한 칸만 그림. 안 그리는 칸의 값은 저장값에서 읽는다(스타일 `pj.subtitle_style`, 엔딩 `clip["ending"]`, 화면·밝기 `saved_frame/grade`). 영상 옵션 `opt_*`는 매 실행 `S[k] = S.get(k)`로 살려 둔다.
 - **타임라인 위쪽 요소 수가 바뀌면 컴포넌트가 새로 그려져 확대·재생헤드가 초기화된다** → 늘었다 줄었다 하는 알림은 `st.container()` 한 칸 안에 (`clip_status`).
 - 확인: 브라우저 창에서 직접(테스트 작업물 복사본 + 다른 포트로 `streamlit run`). AppTest는 컴포넌트를 그리지 않는다.
+
+## 12. 🎨 자막 템플릿 · 캡컷 크기 (2026-12-01)
+
+- `core/sub_templates.py`: 템플릿 **내용은 코드에 없다** — 작업 폴더의 `subtitle_templates.json`(git 제외, 없으면 기능 숨김)에서 읽는다. 남이 만든 템플릿 자료를 공개 저장소에 다시 배포하지 않기 위해서. 테스트는 만든 예시 묶음으로.
+  - 값은 캡컷 화면 숫자 그대로 적고 `role_style`로 우리 스타일로 바꾼다. 메인 → `pj.subtitle_style`, 인트로 → 고정 문구 레이어, 포인트 → 자막 스타일 레이어 (레이어에 `template`·`template_role`). 다시 넣으면 같은 역할 레이어의 id·문구를 이어받아 `line_layers`가 풀리지 않게. `clip["template_prev_style"]` = 템플릿 빼기로 돌아갈 기본 자막 스타일.
+- 캡컷 크기 ↔ px (`core/style.py`): 캡컷 크기 1 = em 6.4px(세로 1920), 획 두께 1 = em × 0.0042. 11-29 캡컷 초안 표지(`draft_cover.jpg`)에서 잰 값. 우리 크기(ASS Fontsize)는 libass가 OS/2 winAscent+winDescent 높이로 맞추므로 `line_ratio(font_file)`를 곱한다. 캡컷 보내기(`text_params`)·가져오기(`text_position`)도 같은 식 (전에는 px/12).
+- 글꼴: `core/fontpack.py`가 템플릿 파일의 `downloads`를 `static/fonts/`에 받는다(woff/woff2는 ttf로 변환, zip은 `주소#안의 경로`). git 제외. `font_files()`가 이 폴더도 읽고, 타임라인 화면은 payload `fonts`로 `/app/static/fonts/…`를 FontFace로 불러온다. **'수정 금지' 글꼴은 웹 글꼴을 바꾸지 말고 저작권자 원본 주소를 적는다.** 자동으로 못 받는 것은 `manual`(안내 링크) + `fallback`(받기 전 대신 쓸 글꼴).
+- **글꼴 파일에 굵게(bold)를 켜면 libass가 가짜 굵기를 덧입힌다** → 템플릿은 기본 bold=False (굵은 글꼴 파일을 고른다).
+- 템플릿 만들기·가져오기: `from_current`(지금 기본 자막 + 인트로·포인트 레이어 → 캡컷 숫자, `role_from_style`은 `role_style`의 반대), `merge`(같은 id는 새 번호, 글꼴 표 등은 없는 것만), `remove`, `save`(작업 폴더). 넣기·빼기는 되돌리기에 쌓인다(`_undo_state`에 `subtitle_style` 포함).
+
+## 13. ✎ 자막 줄마다 모양 (프리미어의 캡션 스타일 덮어쓰기, 2026-12-01)
+
+- `clip["line_styles"] = {line_key: {스타일 일부…, "effect"}}` → `ExportOptions.line_styles`. 트랙 스타일 = `_base_layer_id`(고른 자막 레이어 > 화자 색 > 기본 자막). 덮은 줄은 `override_id(base, ov)` = `"<base>~s<해시>"` 레이어를 `layer_list`가 만들어 ASS·캡컷·타임라인이 그대로 쓴다(같은 모양이면 레이어 하나). 레이어를 숨기거나 지웠으면 기본 자막 위에 덮는다.
+- `LINE_MAPS`에 `line_styles` 포함 → 자막 시간 옮기기·나누기·합치기·캡컷 가져오기에서 같이 따라간다.
+- 타임라인 op: `sub_style`(바꾼 칸만 보냄, `style: null` = 지우기, 글꼴 이름 → 이 PC 글꼴 파일), `sub_style_push`(트랙 스타일에 반영: 레이어면 그 레이어, 아니면 `pj.subtitle_style`·`main_effect` — 같은 트랙에서 똑같이 바꾼 줄도 지움), `sub_style_layer`(새 자막 스타일 레이어 + 그 줄에 지정). payload: 줄마다 `ov`, `font_list`, `effects`, styles마다 `effect`.
+
+## 14. ✨ 글자 일부 꾸미기 (2026-12-01)
+
+- `clip["line_spans"] = {line_key: [{"t": 글자, "n": 몇 번째로 나오는 글자인지, "style": {color·font_name·font_file·size·bold·italic·underline·outline·outline_color}}]}` → `ExportOptions.line_spans`. 위치가 아니라 글자로 찾는다(`spans.find`) — 문구를 고쳐 글자가 없어지면 그냥 무시.
+- `core/spans.py`: `clip_events(..., marks=True)`일 때만 화면 나누기 전에 글자 앞뒤에 표시(`\ue000`+번호 글자 … `\ue001`, 유니코드 개인 영역)를 넣는다. 줄 나누기·시간 나누기는 표시를 글자로 세지 않는다(`subtitles._vlen`). `build_ass_layers(spans=표)`가 표시 → `{\fn\fs\1c…}` 태그로 바꾸고, 끝나면 **바꾼 칸만 원래 스타일 값으로 되돌린다**(`\r`은 효과 애니메이션까지 풀어서 안 씀). 테이프·올라오기(subfx) 레이어는 표시를 지운다.
+- marks=True를 쓰는 곳: 내보내기(`export_clip`, SRT는 `spans.strip`), 타임라인 화면(payload `span_styles`, JS `spanMarkup`), 자막 목록 장면(`subtitle_frames`). 그 밖(`clip_subs`·캡컷 보내기)은 기본 marks=False라 글자만.
+- 타임라인 op: `sub_span`(t, n, style — 같은 글자면 합치고, 겹치는 꾸밈은 지우고 새로), `sub_span_del`(j). `LINE_MAPS`에 `line_spans`.

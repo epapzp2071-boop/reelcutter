@@ -127,6 +127,16 @@ let playing = false, dragging = null, lastVideo = null, fitted = false, lastFocu
 const $ = id => document.getElementById(id);
 const v = $("v");
 
+// 앱이 받은 글꼴(static/fonts)은 윈도우에 설치돼 있지 않으니 글꼴 이름으로 직접 불러온다
+const loadedFonts = new Set();
+function loadFonts(map) {
+  for (const [name, url] of Object.entries(map)) {
+    if (loadedFonts.has(name)) continue;
+    loadedFonts.add(name);
+    new FontFace(name, `url("${url}")`).load().then(f => { document.fonts.add(f); renderOverlay(); }).catch(() => {});
+  }
+}
+
 window.addEventListener("message", e => {
   const m = e.data || {};
   if (m.type !== "streamlit:render") return;
@@ -135,6 +145,7 @@ window.addEventListener("message", e => {
   $("busy").style.display = "none";
   const first = !D;
   D = data;
+  loadFonts(D.fonts || {});
   subs = D.subs.map(x => Object.assign({}, x));
   keeps = D.keeps.map(x => x.slice());
   if (first || t < D.range[0] || t > D.range[1]) t = D.keeps.length ? D.keeps[0][0] : D.seg[0];
@@ -189,8 +200,35 @@ v.addEventListener("loadeddata", () => { v.currentTime = Math.max(0, t - D.range
 v.addEventListener("error", () => { if (D && D.video) $("msg").textContent = "미리보기 영상을 열지 못했습니다. 프로그램을 다시 켜 보세요."; });
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
-function markup(text, st) {
-  if (!st.raw) return esc(text).replace(/\n/g, "<br>");
+// 글자 일부 꾸밈 표시 (core.spans):  + 번호 글자 … 
+function spanCss(sp, k, st) {
+  const css = [];
+  if (sp.color) css.push(`color:${sp.color}`);
+  if (sp.font_name) css.push(`font-family:'${sp.font_name}','Malgun Gothic',sans-serif`);
+  if (sp.size) css.push(`font-size:${(sp.size * k * st.scale_y / 100).toFixed(1)}px`);
+  if (sp.bold !== undefined) css.push(`font-weight:${sp.bold ? 800 : 400}`);
+  if (sp.italic !== undefined) css.push(`font-style:${sp.italic ? "italic" : "normal"}`);
+  if (sp.underline !== undefined) css.push(`text-decoration:${sp.underline ? "underline" : "none"}`);
+  const oc = sp.outline_color || st.outline_color, ow = (sp.outline !== undefined ? sp.outline : (st.box ? 0 : st.outline)) * k;
+  if ((sp.outline_color || sp.outline !== undefined) && ow > 0) { const sh = [];
+    for (let a = 0; a < 16; a++) sh.push(`${(Math.cos(a / 8 * Math.PI) * ow).toFixed(1)}px ${(Math.sin(a / 8 * Math.PI) * ow).toFixed(1)}px 0 ${oc}`);
+    css.push(`text-shadow:${sh.join(",")}`); }
+  return css.join(";");
+}
+function spanMarkup(text, st, k) {
+  let out = "", open = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "" && i + 1 < text.length) { const sp = (D.span_styles || [])[text.charCodeAt(i + 1) - 0xE100];
+      out += `<span style="${sp ? spanCss(sp, k, st) : ""}">`; open++; i++; continue; }
+    if (c === "") { if (open) { out += "</span>"; open--; } continue; }
+    if (c >= "" && c <= "") continue;
+    out += c === "\n" ? "<br>" : esc(c);
+  }
+  return out + "</span>".repeat(open);
+}
+function markup(text, st, k) {
+  if (!st.raw) return /[-]/.test(text) ? spanMarkup(text, st, k || 1) : esc(text).replace(/\n/g, "<br>");
   let out = "", on = false;
   for (const part of String(text).split("*")) {
     out += on ? `<span style="color:${st.highlight}">${esc(part)}</span>` : esc(part);
@@ -223,7 +261,7 @@ function renderOverlay() {
       `<span style="display:inline-block;font-family:'${st.font_name}','Malgun Gothic',sans-serif;font-size:${size.toFixed(1)}px;` +
       `line-height:1.18;font-weight:${st.bold ? 800 : 400};font-style:${st.italic ? "italic" : "normal"};` +
       `text-decoration:${st.underline ? "underline" : "none"};color:${st.color};letter-spacing:${(st.spacing * k).toFixed(1)}px;` +
-      `transform:scaleX(${st.scale_x / st.scale_y});${shadow}${box}white-space:normal;word-break:keep-all;max-width:100%">${markup(text, st)}</span></div>`;
+      `transform:scaleX(${st.scale_x / st.scale_y});${shadow}${box}white-space:normal;word-break:keep-all;max-width:100%">${markup(text, st, k)}</span></div>`;
   }
   ov.innerHTML = html;
   const vtxt = vt === null ? "컷 (잘리는 부분)" : "릴스 " + fmt(vt, true);
@@ -350,6 +388,7 @@ function drawSubs() {
     const el = block("S1", "blk", s.s, s.e, esc(s.text.replace(/\|/g, " ")), "var(--sub)", true);
     const c = subColor(s); if (c) el.style.borderLeft = `4px solid ${c}`;
     if (s.layer) el.style.background = "#7a4f86";
+    if (s.ov || (s.spans && s.spans.length)) { el.style.boxShadow = "inset 0 -3px 0 #ffcc33"; el.innerHTML = "✎ " + el.innerHTML; }   // 이 자막만 바꾼 모양·글자 꾸밈
     if (sel && sel.type === "sub" && sel.i === i) el.classList.add("sel");
     el.title = s.text; el.onmousedown = e => startDrag(e, "sub", i);
     el.ondblclick = e => { e.stopPropagation(); selectSub(i); const ta = $("insText"); if (ta) { ta.focus(); ta.select(); } };
@@ -482,6 +521,94 @@ function inspectorTimes() {
 function viewText(a, b) { const va = viewOf(a), vb = viewOf(Math.max(a, b - 0.001));
   return va === null && vb === null ? "이 자막은 잘리는 부분(마) 안에 있어 영상에 안 나옵니다" :
     `릴스 ${va === null ? "-" : fmt(va, true)} ~ ${vb === null ? "-" : fmt(vb, true)}`; }
+// 글자 일부만 꾸미기 (프리미어에서 글자를 드래그해 색·글꼴 바꾸기): 위 문구 칸에서 글자를 골라 적용
+let spanSel = null;          // {t, n} 문구 칸에서 고른 글자 (n = 그 글자가 몇 번째로 나오는지)
+function spanPanel(s) {
+  const st = D.styles[s.look] || D.styles.main;
+  const fonts = D.font_list.some(f => f.name === st.font_name) ? D.font_list : [{name: st.font_name, label: st.font_name}, ...D.font_list];
+  const list = (s.spans || []).map((x, j) => `<span class="chip" style="${spanCss(x.style, 13 / Math.max(1, x.style.size || st.size), st)}">「${esc(x.t)}」
+    <b data-spdel="${j}" title="이 꾸밈 지우기" style="cursor:pointer;color:#f88">✕</b></span>`).join(" ");
+  return `<div style="margin:6px 0;border:1px solid var(--line);border-radius:4px;padding:4px 6px">
+    <div class="row"><b>✨ 글자 일부 꾸미기</b> <span class="hint" id="spSelInfo">위 문구에서 글자를 드래그해 고르세요</span></div>
+    <div class="row">글자색 <input type="color" id="spColor" value="${st.color === "#FFE400" ? "#FF3B30" : "#FFE400"}">
+      글꼴 <select id="spFont" style="max-width:150px"><option value="">(그대로)</option>${fonts.map(f => `<option value="${esc(f.name)}">${esc(f.label)}</option>`).join("")}</select></div>
+    <div class="row">크기 <input type="number" id="spSize" value="${Math.round(st.size)}" step="1" min="20" max="260" style="width:60px">
+      <label><input type="checkbox" id="spBold" ${st.bold ? "checked" : ""}> 굵게</label>
+      테두리색 <input type="color" id="spOutline" value="${st.outline_color}">
+      <button id="spApply" disabled>고른 글자에 적용</button></div>
+    ${list ? `<div class="row">${list}</div>` : ""}
+  </div>`;
+}
+function bindSpans(s) {
+  const ta = $("insText"), info = $("spSelInfo"), btn = $("spApply"); if (!ta || !btn) return;
+  const st = D.styles[s.look] || D.styles.main;
+  const pick = () => {
+    const a = ta.selectionStart, b = ta.selectionEnd, t = ta.value.slice(a, b);
+    if (!t.trim() || ta.value.trim() !== s.text) { spanSel = null; btn.disabled = true;
+      info.textContent = ta.value.trim() !== s.text ? "문구를 먼저 저장하세요 (칸 밖 누르기)" : "위 문구에서 글자를 드래그해 고르세요"; return; }
+    let n = 0, p = ta.value.indexOf(t); while (p >= 0 && p < a) { n++; p = ta.value.indexOf(t, p + 1); }
+    spanSel = {t, n}; btn.disabled = false; info.textContent = `고른 글자: 「${t}」`;
+  };
+  for (const ev of ["mouseup", "keyup", "select"]) ta.addEventListener(ev, pick);
+  for (const id of ["spColor", "spFont", "spSize", "spBold", "spOutline"]) { const x = $(id); if (x) x.onkeydown = e => e.stopPropagation(); }
+  btn.onmousedown = e => e.preventDefault();          // 버튼을 눌러도 문구 칸의 고른 글자가 풀리지 않게
+  btn.onclick = () => {
+    if (!spanSel) return;
+    const style = {color: $("spColor").value.toUpperCase()};
+    if ($("spFont").value) style.font_name = $("spFont").value;
+    if (+$("spSize").value && Math.round(+$("spSize").value) !== Math.round(st.size)) style.size = Math.round(+$("spSize").value);
+    if ($("spBold").checked !== !!st.bold) style.bold = $("spBold").checked;
+    if ($("spOutline").value.toUpperCase() !== String(st.outline_color).toUpperCase()) style.outline_color = $("spOutline").value.toUpperCase();
+    send({op: "sub_span", i: s.i, orig: orig(sel.i), t: spanSel.t, n: spanSel.n, style});
+  };
+  $("inspector").querySelectorAll("[data-spdel]").forEach(x => x.onclick = () =>
+    send({op: "sub_span_del", i: s.i, orig: orig(sel.i), j: +x.dataset.spdel}));
+}
+
+// 이 자막만 모양 바꾸기 (프리미어의 캡션 스타일): 트랙 스타일(기본 자막·자막 레이어) 위에 이 줄만 덮는다
+let lookOpen = false;
+function lookPanel(s) {
+  const st = D.styles[s.look] || D.styles.main;
+  const fonts = D.font_list.some(f => f.name === st.font_name) ? D.font_list : [{name: st.font_name, label: st.font_name}, ...D.font_list];
+  const num = (id, v, step, min, max) => `<input type="number" id="${id}" value="${(+v).toFixed(step < 1 ? 1 : 0)}" step="${step}" min="${min}" max="${max}" style="width:64px">`;
+  const effects = Object.entries(D.effects).map(([k, n]) => `<option value="${k}" ${st.effect === k ? "selected" : ""}>${esc(n)}</option>`).join("");
+  return `<details id="insLook" ${lookOpen || s.ov ? "open" : ""} style="margin:6px 0;border:1px solid var(--line);border-radius:4px;padding:4px 6px">
+    <summary style="cursor:pointer">🎨 이 자막만 모양 바꾸기 ${s.ov ? '<b style="color:#ffcc33">✎ 바꿈</b>' : '<span class="hint">(지금은 트랙 스타일 그대로)</span>'}</summary>
+    <div class="row">글꼴 <select id="lkFont" style="max-width:190px">${fonts.map(f => `<option value="${esc(f.name)}" ${f.name === st.font_name ? "selected" : ""}>${esc(f.label)}</option>`).join("")}</select></div>
+    <div class="row">크기 ${num("lkSize", st.size, 1, 20, 260)} <label><input type="checkbox" id="lkBold" ${st.bold ? "checked" : ""}> 굵게</label>
+      글자색 <input type="color" id="lkColor" value="${st.color}"></div>
+    <div class="row">테두리 ${num("lkOutline", st.outline, 0.5, 0, 20)} <input type="color" id="lkOutlineColor" value="${st.outline_color}">
+      그림자 ${num("lkShadow", st.shadow, 0.5, 0, 20)}</div>
+    <div class="row"><label><input type="checkbox" id="lkBox" ${st.box ? "checked" : ""}> 배경 박스</label>
+      <input type="color" id="lkBoxColor" value="${st.box_color}"> 불투명 ${num("lkBoxOp", st.box_opacity * 100, 5, 0, 100)}%</div>
+    <div class="row">위치(아래에서 %) ${num("lkPos", st.position, 1, 0, 95)} 효과 <select id="lkEffect">${effects}</select></div>
+    <div class="row"><button id="lkReset" ${s.ov ? "" : "disabled"} title="이 자막만 바꾼 모양을 지우고 트랙 스타일로">↺ 트랙 스타일로</button>
+      <button id="lkPush" ${s.ov ? "" : "disabled"} title="이 모양을 이 자막의 트랙 스타일(${s.layer ? "자막 레이어" : "기본 자막"})에 반영 — 같은 트랙의 모든 자막이 바뀝니다">⬆ 트랙 스타일에 반영</button>
+      <button id="lkLayer" ${s.ov ? "" : "disabled"} title="이 모양으로 새 자막 스타일 레이어를 만들고 이 자막에 씁니다 — 다른 자막도 그 레이어를 고르면 같은 모양">＋ 새 자막 스타일로</button></div>
+  </details>`;
+}
+function bindLook(s) {
+  const box = $("insLook"); if (!box) return;
+  box.ontoggle = () => { lookOpen = box.open; };
+  const put = style => send({op: "sub_style", i: s.i, orig: orig(sel.i), style});
+  const on = (id, fn, ev = "change") => { const x = $(id); if (!x) return; x.addEventListener(ev, () => put(fn(x)));
+    x.onkeydown = e => e.stopPropagation(); };
+  on("lkFont", x => ({font_name: x.value}));
+  on("lkSize", x => ({size: Math.round(+x.value)}));
+  on("lkBold", x => ({bold: x.checked}));
+  on("lkColor", x => ({color: x.value.toUpperCase()}));
+  on("lkOutline", x => ({outline: +x.value}));
+  on("lkOutlineColor", x => ({outline_color: x.value.toUpperCase()}));
+  on("lkShadow", x => ({shadow: +x.value}));
+  on("lkBox", x => ({box: x.checked}));
+  on("lkBoxColor", x => ({box_color: x.value.toUpperCase()}));
+  on("lkBoxOp", x => ({box_opacity: Math.max(0, Math.min(1, +x.value / 100))}));
+  on("lkPos", x => ({position: +x.value}));
+  on("lkEffect", x => ({effect: x.value}));
+  $("lkReset").onclick = () => send({op: "sub_style", i: s.i, orig: orig(sel.i), style: null});
+  $("lkPush").onclick = () => send({op: "sub_style_push", i: s.i, orig: orig(sel.i)});
+  $("lkLayer").onclick = () => send({op: "sub_style_layer", i: s.i, orig: orig(sel.i)});
+}
 function inspector() {
   const el = $("inspector");
   if (!D) return;
@@ -509,7 +636,7 @@ function inspector() {
       <textarea id="insText" title="| = 줄바꿈, || = 다음 화면. Ctrl+Enter = 저장">${esc(s.text)}</textarea>
       <div class="row">시작 <input type="number" id="insS" step="0.05" value="${s.s.toFixed(2)}"> 끝
         <input type="number" id="insE" step="0.05" value="${s.e.toFixed(2)}"> <span class="hint">(원본 초)</span></div>
-      <div class="row hint" id="insView">${viewText(s.s, s.e)}</div>${sp}${ly}
+      <div class="row hint" id="insView">${viewText(s.s, s.e)}</div>${sp}${ly}${spanPanel(s)}${lookPanel(s)}
       <div class="row"><button id="insPlay">▶ 이 자막 재생</button><button id="insSplit">✂ 재생헤드에서 나누기 (C)</button>
         <button id="insMerge">⤵ 다음과 합치기</button><button id="insDel">🗑 삭제</button></div>
       <div class="hint">문구를 고친 뒤 칸 밖을 누르거나 Ctrl+Enter로 저장합니다.</div>`;
@@ -520,6 +647,8 @@ function inspector() {
       inp.onchange = () => { const a = +$("insS").value, b = +$("insE").value; if (b - a >= 0.2) commitSub(sel.i, {s: a, e: b}); }; }
     el.querySelectorAll("[data-sp]").forEach(c => c.onclick = () => send({op: "sub_speaker", i: s.i, orig: orig(sel.i), sid: c.dataset.sp}));
     const lsel = $("insLayer"); if (lsel) lsel.onchange = () => send({op: "sub_layer", i: s.i, orig: orig(sel.i), lid: lsel.value});
+    bindLook(s);
+    bindSpans(s);
     $("insPlay").onclick = () => { seek(s.s); play(); };
     $("insSplit").onclick = () => { if (t <= s.s || t >= s.e) seek((s.s + s.e) / 2); cutAtPlayhead(); };
     $("insMerge").onclick = () => send({op: "sub_merge", i: s.i, orig: orig(sel.i)});

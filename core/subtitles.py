@@ -1,4 +1,5 @@
 """SRT 읽기/쓰기, 인코딩 처리, 릴스용 줄나눔. 내부 자막 형식: Sub(start, end, text), 원본 기준 초."""
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -91,11 +92,18 @@ def to_prompt_text(subs: list[Sub], first_index: int = 1) -> str:
 
 # ── 릴스용 다시 나누기 ─────────────────────────────────────────────
 
+_MARKS = re.compile("[\ue000-\uefff]")     # 글자 일부 꾸밈 표시 (core.spans) — 글자 수에 넣지 않는다
+
+
+def _vlen(s: str) -> int:
+    return len(_MARKS.sub("", s))
+
+
 def _wrap_words(words: list[str], max_chars: int) -> list[str]:
     """어절 단위로 한 줄 max_chars 이하가 되게 묶는다. 한 어절이 너무 길면 강제로 자른다."""
     lines, cur = [], ""
     for w in words:
-        while len(w) > max_chars:
+        while _vlen(w) > max_chars and len(w) > max_chars:
             if cur:
                 lines.append(cur)
                 cur = ""
@@ -104,7 +112,7 @@ def _wrap_words(words: list[str], max_chars: int) -> list[str]:
         if not w:
             continue
         cand = f"{cur} {w}" if cur else w
-        if len(cand) <= max_chars:
+        if _vlen(cand) <= max_chars:
             cur = cand
         else:
             lines.append(cur)
@@ -138,7 +146,7 @@ def split_for_reels(subs, max_chars: int = 16, max_lines: int = 2):
             chunks += [lines[i:i + max_lines] for i in range(0, len(lines), max_lines)]
         if not chunks:
             continue
-        weights = [sum(len(l.replace(" ", "")) for l in c) for c in chunks]
+        weights = [sum(_vlen(l.replace(" ", "")) for l in c) for c in chunks]
         total = sum(weights) or 1
         t = a
         for i, (c, w) in enumerate(zip(chunks, weights)):

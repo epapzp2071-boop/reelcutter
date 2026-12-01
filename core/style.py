@@ -35,6 +35,7 @@ class SubtitleStyle:
     underline: bool = False
     align: str = "center"              # 가로 정렬: left | center | right
     opacity: float = 1.0               # 글자(테두리 포함) 불투명도
+    shadow_opacity: float = 0.5        # 그림자 진하기 (0~1)
 
     def to_dict(self):
         return asdict(self)
@@ -119,7 +120,7 @@ def _style_line(name: str, st: SubtitleStyle, play_w: int, play_h: int) -> str:
         outline_c = back_c = ass_color(st.box_color, st.box_opacity * st.opacity)
     else:
         border, outline, shadow = 1, st.outline * k, st.shadow * k
-        outline_c, back_c = ass_color(st.outline_color, st.opacity), ass_color("#000000", 0.5 * st.opacity)
+        outline_c, back_c = ass_color(st.outline_color, st.opacity), ass_color("#000000", st.shadow_opacity * st.opacity)
     margin_lr = round(play_w * st.margin_x / 100)
     margin_v = round(play_h * st.position / 100)
     align = {"left": 1, "right": 3}.get(st.align, 2)   # 아래 기준 왼쪽·가운데·오른쪽
@@ -152,17 +153,21 @@ def build_ass(events, style: SubtitleStyle, play_w: int = 1080, play_h: int = RE
     return "\n".join(head + body) + "\n"
 
 
-def build_ass_layers(events, layers: list[dict], play_w: int = 1080, play_h: int = REF_H) -> str:
+def build_ass_layers(events, layers: list[dict], play_w: int = 1080, play_h: int = REF_H, spans: list | None = None) -> str:
     """여러 자막 레이어. layers: [{"id", "style": SubtitleStyle, "effect", "raw", "z"}] (id "main" = 기본 자막).
     events: [(start, end, text, layer_id)]. raw 레이어의 text는 이미 ASS 문법(강조색 태그 등)."""
     names = {L["id"]: ("Default" if L["id"] == "main" else f"L{i}") for i, L in enumerate(layers)}
     by_id = {L["id"]: L for L in layers}
     head = _ass_head([_style_line(names[L["id"]], L["style"], play_w, play_h) for L in layers], play_w, play_h)
     body = []
+    from core import spans as sp                         # 글자 일부 꾸밈 (spans가 이 모듈을 쓰므로 여기서 불러온다)
     from core import subfx                               # 테이프 띠·올라오기 (subfx가 이 모듈을 쓰므로 여기서 불러온다)
     for s, e, t, lid in events:
         L = by_id.get(lid) or by_id["main"]
         text = t if L.get("raw") else ass_text(t)
+        if not L.get("raw") and sp.MARKS.search(text):
+            # 테이프 띠·올라오기는 낱말 너비를 직접 재므로 꾸밈 없이 글자만
+            text = sp.strip(text) if subfx.needs_fx(L) or not spans else sp.to_ass(text, spans, L["style"], play_h / REF_H)
         if subfx.needs_fx(L):
             body += subfx.layer_events(s, e, text, L, names[L["id"]], play_w, play_h)
             continue
@@ -242,10 +247,14 @@ def read_font_faces(path: Path) -> list[dict]:
     return out
 
 
+FONT_DIR = Path(__file__).resolve().parents[1] / "static" / "fonts"   # 앱이 받은 글꼴 (core.fontpack)
+
+
 def font_files() -> list[Path]:
-    """레지스트리(모든 사용자 + 현재 사용자)에 등록된 폰트 파일."""
+    """레지스트리(모든 사용자 + 현재 사용자)에 등록된 폰트 파일 + 앱이 받은 글꼴(static/fonts)."""
+    extra = sorted(p for p in FONT_DIR.glob("*") if p.suffix.lower() in FONT_EXT) if FONT_DIR.is_dir() else []
     if os.name != "nt":
-        return []
+        return extra
     import winreg
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     out = []
@@ -265,7 +274,7 @@ def font_files() -> list[Path]:
                 p = Path(value) if os.path.isabs(str(value)) else win_fonts / str(value)
                 if p.suffix.lower() in FONT_EXT and p.is_file():
                     out.append(p)
-    return sorted(set(out))
+    return sorted(set(out)) + extra
 
 
 def list_fonts(cache_file: Path, hangul_only: bool = True) -> list[dict]:
@@ -293,3 +302,48 @@ def list_fonts(cache_file: Path, hangul_only: bool = True) -> list[dict]:
             seen.add(f["name"])
             out.append({"name": f["name"], "label": f["label"], "file": path})
     return sorted(out, key=lambda f: f["label"].lower())
+
+
+# ── 캡컷 글자 크기 ↔ 우리 크기(px) ─────────────────────────────────
+# 캡컷 '크기' 1 = 세로 1920 화면에서 글자 한 칸(em) 약 6.4px. 11-29 캡컷 초안 표지에서 실제로 잰 값
+# (크기 7.5 × 배율 1.06 → 본고딕 글자 폭 51px). 우리 크기(ASS Fontsize)는 libass가 글꼴의 윗선~아랫선(OS/2 win)
+# 높이로 맞추므로 글꼴마다 em 대비 비율이 다르다 → 글꼴 파일을 읽어 맞춘다.
+CC_EM = 6.4
+CC_BORDER = 0.0042        # 캡컷 획 두께(화면 숫자) 1 = em의 0.42% (같은 표지에서 잼)
+_RATIO: dict = {}
+
+
+def line_ratio(font_file) -> float:
+    """글꼴의 (윗선 + 아랫선) / em. 파일이 없으면 1.35 (맑은 고딕 근처)."""
+    key = str(font_file or "")
+    if key not in _RATIO:
+        r = 1.35
+        try:
+            from fontTools.ttLib import TTCollection, TTFont
+            f = (TTCollection(key, lazy=True).fonts[0] if key.lower().endswith((".ttc", ".otc"))
+                 else TTFont(key, lazy=True, fontNumber=0))
+            os2, upm = f["OS/2"], f["head"].unitsPerEm
+            if os2.usWinAscent + os2.usWinDescent > 0:
+                r = (os2.usWinAscent + os2.usWinDescent) / upm
+        except Exception:
+            pass
+        _RATIO[key] = r
+    return _RATIO[key]
+
+
+def cc_to_px(cc_size: float, font_file=None) -> float:
+    """캡컷 글자 크기 → 우리 크기(px, 세로 1920 기준)."""
+    return cc_size * CC_EM * line_ratio(font_file)
+
+
+def px_to_cc(px: float, font_file=None) -> float:
+    return px / (CC_EM * line_ratio(font_file))
+
+
+def cc_border_to_px(width: float, cc_size: float) -> float:
+    """캡컷 획 두께(화면 숫자 0~100) → 우리 테두리 두께(px)."""
+    return width * CC_BORDER * cc_size * CC_EM
+
+
+def px_border_to_cc(outline: float, cc_size: float) -> float:
+    return outline / (CC_BORDER * cc_size * CC_EM) if cc_size > 0 else 0.0
