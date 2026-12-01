@@ -440,7 +440,7 @@ function startDrag(e, type, i) {
   if (type === "sub") { lo = i > 0 ? subs[i - 1].e : D.range[0]; hi = i + 1 < subs.length ? subs[i + 1].s : D.range[1]; }
   else { lo = i > 0 ? keeps[i - 1][1] : D.range[0]; hi = i + 1 < keeps.length ? keeps[i + 1][0] : D.range[1]; }
   const minLen = type === "sub" ? 0.2 : 0.05;
-  // 맞닿은 자막의 경계를 끌면 두 자막이 같이 움직인다 (프리미어 '롤링 편집'). Alt를 누르면 이 자막만 (틈이 생김)
+  // 맞닿은 자막의 경계를 끌면 두 자막이 같이 움직인다 (롤링 편집). Alt를 누르면 이 자막만 (틈이 생김)
   let roll = null;
   if (type === "sub" && !e.altKey) {
     if (mode === "l" && i > 0 && Math.abs(subs[i - 1].e - subs[i].s) < 0.01) { roll = i - 1; lo = subs[i - 1].s + minLen; }
@@ -511,7 +511,7 @@ $("bFit").onclick = () => { fit(); drawAll(); };
 $("zoom").oninput = e => { const sc = $("scroll"); const mid = T(sc.scrollLeft + sc.clientWidth / 2);
   pps = +e.target.value; drawAll(); sc.scrollLeft = X(mid) - sc.clientWidth / 2; };
 
-// ── 오른쪽 속성 칸 (프리미어의 효과 컨트롤처럼) ──────────────────────
+// ── 오른쪽 속성 칸 ──────────────────────
 function selectSub(i) { sel = {type: "sub", i, key: {s: subs[i].s, text: subs[i].text}}; inspector(); drawSel(); }
 function inspectorTimes() {
   if (!sel || sel.type !== "sub") return; const s = subs[sel.i];
@@ -521,7 +521,7 @@ function inspectorTimes() {
 function viewText(a, b) { const va = viewOf(a), vb = viewOf(Math.max(a, b - 0.001));
   return va === null && vb === null ? "이 자막은 잘리는 부분(마) 안에 있어 영상에 안 나옵니다" :
     `릴스 ${va === null ? "-" : fmt(va, true)} ~ ${vb === null ? "-" : fmt(vb, true)}`; }
-// 글자 일부만 꾸미기 (프리미어에서 글자를 드래그해 색·글꼴 바꾸기): 위 문구 칸에서 글자를 골라 적용
+// 글자 일부만 꾸미기: 위 문구 칸에서 글자를 골라 적용
 let spanSel = null;          // {t, n} 문구 칸에서 고른 글자 (n = 그 글자가 몇 번째로 나오는지)
 function spanPanel(s) {
   const st = D.styles[s.look] || D.styles.main;
@@ -565,7 +565,7 @@ function bindSpans(s) {
     send({op: "sub_span_del", i: s.i, orig: orig(sel.i), j: +x.dataset.spdel}));
 }
 
-// 이 자막만 모양 바꾸기 (프리미어의 캡션 스타일): 트랙 스타일(기본 자막·자막 레이어) 위에 이 줄만 덮는다
+// 이 자막만 모양 바꾸기: 트랙 스타일(기본 자막·자막 레이어) 위에 이 줄만 덮는다
 let lookOpen = false;
 function lookPanel(s) {
   const st = D.styles[s.look] || D.styles.main;

@@ -2785,7 +2785,7 @@ def clip_status(sel: str, clip: dict):
         show_flash("undo")
 
 
-# ── 🎬 프리미어식 타임라인 (components/timeline) ─────────────────────────
+# ── 🎬 타임라인 편집 화면 (components/timeline) ─────────────────────────
 # 위: 프로그램 모니터(컷을 건너뛰며 재생, 자막을 겹쳐 그림) + 속성 칸, 아래: V1 영상·A1 소리·S1 자막·T1 문구·V2 덮기 트랙.
 # 끌어서 고친 결과는 이벤트로 돌아온다 → S.tl_pending에 두고 다시 실행 → 다음 실행 맨 앞(입력칸을 그리기 전)에서 적용한다.
 
@@ -2818,7 +2818,7 @@ def _set_seg(sel: str, clip: dict, a: float, b: float):
 
 
 def _line_span_event(clip: dict, op: str, k: str, text: str, ev: dict):
-    """자막 한 줄 안의 글자 일부 꾸미기 (프리미어에서 글자를 골라 색·글꼴 바꾸기). 같은 글자를 다시 꾸미면 덮어쓴다."""
+    """자막 한 줄 안의 글자 일부 꾸미기 (글자를 골라 색·글꼴 바꾸기). 같은 글자를 다시 꾸미면 덮어쓴다."""
     m = clip.setdefault("line_spans", {})
     items = list(m.get(k) or [])
     if op == "sub_span_del":
@@ -2849,7 +2849,7 @@ def _line_span_event(clip: dict, op: str, k: str, text: str, ev: dict):
 
 
 def _line_style_event(sel: str, clip: dict, op: str, k: str, style: dict | None):
-    """자막 한 줄의 모양 (프리미어의 캡션 스타일): 이 줄만 바꾸기 / 트랙 스타일에 반영 / 새 자막 스타일 레이어로."""
+    """자막 한 줄의 모양: 이 줄만 바꾸기 / 트랙 스타일에 반영 / 새 자막 스타일 레이어로."""
     m = clip.setdefault("line_styles", {})
     if op == "sub_style":
         if style is None:                                # 트랙 스타일로 되돌리기

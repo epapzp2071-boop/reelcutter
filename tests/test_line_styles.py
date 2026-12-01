@@ -1,4 +1,4 @@
-"""자막 줄마다 바꾼 모양 (프리미어의 캡션 스타일 덮어쓰기): 트랙 스타일 위에 그 줄만 덮는다."""
+"""자막 줄마다 바꾼 모양: 트랙 스타일 위에 그 줄만 덮는다."""
 from core import sub_templates as T
 from core.compose import Plan
 from core.export import ExportOptions, clip_events, layer_list, line_key, line_layer_id, override_id

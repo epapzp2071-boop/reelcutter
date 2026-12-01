@@ -77,7 +77,7 @@ reelcutter/
 │  ├─ capcut_export.py       # (선택) pycapcut으로 캡컷 초안 생성 — 타임라인 그대로(본편 조각·끼워넣기·덮기·배속·자막 텍스트)
 │  ├─ capcut_import.py       # 캡컷 초안 → 릴스로 되가져오기 (남긴 조각·배속·자막·고정 문구)
 │  ├─ speakers.py            # 화자 나누기(추측): 줄마다 목소리 높이 → 두 무리
-│  ├─ timeline_view.py       # 프리미어식 타임라인: 프록시(구간 ±10초, 화면·밝기만 적용) 만들기·찾기, 컴포넌트 데이터(payload), 남길 구간 정리
+│  ├─ timeline_view.py       # 타임라인 편집 화면: 프록시(구간 ±10초, 화면·밝기만 적용) 만들기·찾기, 컴포넌트 데이터(payload), 남길 구간 정리
 │  ├─ subfx.py               # 자막 꾸밈: 테이프 느낌 자막바(글자 너비를 재서 도형으로)·아래에서 올라오기(낱말마다 move+clip). style.build_ass_layers가 부름
 │  └─ clipstate.py           # 릴스(clip) 상태 규칙 한곳: 컷 방식·엔딩 종류·화자 켜기/끄기·요약·경고 (10장)
 ├─ prompts/
@@ -506,7 +506,7 @@ class ManualProvider:
 - **글꼴 파일에 굵게(bold)를 켜면 libass가 가짜 굵기를 덧입힌다** → 템플릿은 기본 bold=False (굵은 글꼴 파일을 고른다).
 - 템플릿 만들기·가져오기: `from_current`(지금 기본 자막 + 인트로·포인트 레이어 → 캡컷 숫자, `role_from_style`은 `role_style`의 반대), `merge`(같은 id는 새 번호, 글꼴 표 등은 없는 것만), `remove`, `save`(작업 폴더). 넣기·빼기는 되돌리기에 쌓인다(`_undo_state`에 `subtitle_style` 포함).
 
-## 13. ✎ 자막 줄마다 모양 (프리미어의 캡션 스타일 덮어쓰기, 2026-12-01)
+## 13. ✎ 자막 줄마다 모양 (트랙 스타일 위에 덮기, 2026-12-01)
 
 - `clip["line_styles"] = {line_key: {스타일 일부…, "effect"}}` → `ExportOptions.line_styles`. 트랙 스타일 = `_base_layer_id`(고른 자막 레이어 > 화자 색 > 기본 자막). 덮은 줄은 `override_id(base, ov)` = `"<base>~s<해시>"` 레이어를 `layer_list`가 만들어 ASS·캡컷·타임라인이 그대로 쓴다(같은 모양이면 레이어 하나). 레이어를 숨기거나 지웠으면 기본 자막 위에 덮는다.
 - `LINE_MAPS`에 `line_styles` 포함 → 자막 시간 옮기기·나누기·합치기·캡컷 가져오기에서 같이 따라간다.

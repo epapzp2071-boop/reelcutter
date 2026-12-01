@@ -47,7 +47,7 @@ class ExportOptions:
     saturation: float = 0.0
     speakers: list = field(default_factory=list)
     line_speakers: dict = field(default_factory=dict)  # {line_key(원본 시작): 화자 id} — 없으면 첫 화자
-    # 자막 줄마다 바꾼 모양 (프리미어의 '캡션 스타일 덮어쓰기'): {line_key: {스타일 일부…, "effect": 효과}} — 트랙 스타일 위에 덮는다
+    # 자막 줄마다 바꾼 모양: {line_key: {스타일 일부…, "effect": 효과}} — 트랙 스타일 위에 덮는다
     line_styles: dict = field(default_factory=dict)
     # 자막 줄 안의 글자 일부만 꾸미기: {line_key: [{"t", "n", "style"}]} (core.spans)
     line_spans: dict = field(default_factory=dict)
