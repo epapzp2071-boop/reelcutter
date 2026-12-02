@@ -86,7 +86,10 @@ def text_params(style, W: int, H: int, lines: int = 1) -> dict:
                                       scale_x=style.scale_x / 100, scale_y=style.scale_y / 100),
     )
     if style.box:
-        params["background"] = cc.TextBackground(color=style.box_color, alpha=style.box_opacity)
+        params["background"] = cc.TextBackground(color=style.box_color, alpha=style.box_opacity,
+                                                 round_radius=max(0.0, min(1.0, style.box_round / 100)),
+                                                 height=max(0.0, min(1.0, style.box_height / 100)),
+                                                 width=max(0.0, min(1.0, style.box_width / 100)))
     elif style.outline > 0:
         params["border"] = cc.TextBorder(color=_rgb(style.outline_color), width=min(100.0, round(px_border_to_cc(style.outline, size), 1)))
     return params

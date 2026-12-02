@@ -29,7 +29,7 @@ from core.project import Project, list_projects
 from core.project import (delete_layer_preset, delete_style_preset, load_default_style, load_layer_presets,
                           load_style_presets, same_file, save_layer_preset,
                           save_default_style, save_style_preset)
-from core.style import ALIGNS, BOX_SHAPES, EFFECTS, SubtitleStyle, style_wiped, list_fonts, read_font_faces
+from core.style import ALIGNS, BOX_DEFAULTS, BOX_MODES, BOX_SHAPES, EFFECTS, SubtitleStyle, style_wiped, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
 from core import fontpack, spans, sub_templates
@@ -1207,6 +1207,34 @@ def _tape_style(key):
     S.pop("preview", None)
 
 
+def box_controls(container, key):
+    """배경 박스 조절 (캡컷 배경과 같은 숫자): 위아래·좌우 여백, 모서리 둥글기, 박스 범위. key(필드) → 위젯 키."""
+    # 값(S[key(f)])은 입력칸 상태가 아니라 그냥 저장값으로 두고, 입력칸은 지금 값이 들어간 이름(key~값)으로 매번 새로 그린다.
+    # 입력칸 상태에 기대면 다시 그리는 도중 브라우저가 칸을 놓쳤을 때 최솟값(0)으로 새로 만들어져 그 값이 저장된다
+    # (12-02 박스 높이·너비가 열어 보기만 했는데 0으로 저장된 오류 — 밝기·화면 슬라이더와 같은 문제, _look_sliders 참고).
+    cur = {f: S.get(key(f), v) for f, v in BOX_DEFAULTS.items()}
+    changed = sum(cur[f] != v for f, v in BOX_DEFAULTS.items())
+    with container.popover("📦 박스 조절" + (f" ({changed}개 바뀜)" if changed else " (여백·둥글기·범위)")):
+        st.caption("숫자는 캡컷 배경과 같습니다 (높이·너비 14 = 기본 여백). 캡컷 프로젝트에도 그대로 들어갑니다."
+                   + ("" if S.get(key("box")) else " **배경 박스를 켜야 보입니다.**"))
+        for f, label in (("box_height", "높이 (위아래 여백)"), ("box_width", "너비 (좌우 여백)"),
+                         ("box_round", "둥글기 (0 = 네모, 100 = 양끝 반원)")):
+            v = float(cur[f])
+            new = st.slider(label, 0.0, 100.0, value=v, step=1.0, key=f"{key(f)}~{v:g}")
+            if new != v:
+                S[key(f)] = float(new)
+        mode = cur["box_mode"] if cur["box_mode"] in BOX_MODES else "line"
+        new = st.radio("박스 범위", list(BOX_MODES), index=list(BOX_MODES).index(mode), format_func=BOX_MODES.get,
+                       key=f"{key('box_mode')}~{mode}", horizontal=True,
+                       help="줄마다 = 줄 길이에 맞춘 박스, 여러 줄을 한 박스로 = 자막 덩어리 하나에 박스 하나, "
+                            "화면 가로 가득 = 화면 왼쪽 끝부터 오른쪽 끝까지 띠")
+        if new != mode:
+            S[key("box_mode")] = new
+        if changed:
+            st.button("박스 기본값으로", key=key("box_reset"),
+                      on_click=lambda: S.update({key(f): v for f, v in BOX_DEFAULTS.items()}))
+
+
 def transform_controls(container, key):
     """편집 프로그램식 글자 변형 (늘이기·회전·자간·기울임·밑줄·정렬·투명도). key(필드) → 위젯 키."""
     changed = sum(S.get(key(f), v) != v for f, v in TRANSFORM_DEFAULTS.items())
@@ -1256,6 +1284,7 @@ def style_panel(aspect, fill, seg_s, seg_e, in_seg) -> SubtitleStyle:
         d2.slider("박스 불투명도", 0.0, 1.0, step=0.05, key="sty_box_opacity", disabled=not S.sty_box)
         b.radio("배경 모양", list(BOX_SHAPES), format_func=BOX_SHAPES.get, key="sty_box_shape", horizontal=True,
                 disabled=not S.sty_box, help="테이프 = 가장자리가 찌글찌글 움직이는 띠 (줄마다 글자 너비에 맞춰 그림)")
+        box_controls(b, lambda f: f"sty_{f}")
         b.button("🎞 테이프 자막바로 (황토색 띠 + 진한 갈색 글자)", key="sty_tape_btn", on_click=_tape_style,
                  args=(lambda f: f"sty_{f}",))
         b.slider("세로 위치 (화면 아래에서 %)", 0.0, 85.0, step=1.0, key="sty_position",
@@ -2380,6 +2409,7 @@ def layer_editor(sel: str, clip: dict, L: dict, o: ExportOptions, fmap: dict, sa
             r2.slider("박스 불투명도", 0.0, 1.0, step=0.05, key=k("st_box_opacity"), disabled=not S[k("st_box")])
             s2.radio("배경 모양", list(BOX_SHAPES), format_func=BOX_SHAPES.get, key=k("st_box_shape"), horizontal=True,
                      disabled=not S[k("st_box")])
+            box_controls(s2, lambda f: k(f"st_{f}"))
             s2.button("🎞 테이프 자막바로", key=k("tape_btn"), on_click=_tape_style, args=(lambda f: k(f"st_{f}"),))
             s2.slider("세로 위치 (화면 아래에서 %)", 0.0, 95.0, step=1.0, key=k("st_position"),
                       help="70~85 = 화면 위쪽, 15~25 = 아래쪽 (릴스 버튼에 안 가리게)")

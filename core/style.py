@@ -22,6 +22,11 @@ class SubtitleStyle:
     box_color: str = "#000000"
     box_opacity: float = 0.6
     box_shape: str = "rect"            # 배경 모양: rect(네모 박스) | tape(테이프 느낌 — 가장자리가 찌글찌글한 띠, core.subfx)
+    # 박스 조절 (캡컷 배경과 같은 숫자): 높이·너비 = 글자 둘레 여백 (14 = 기본), 둥글기 0(네모) ~ 100(양끝이 반원)
+    box_height: float = 14.0
+    box_width: float = 14.0
+    box_round: float = 0.0
+    box_mode: str = "line"             # line(줄마다) | block(여러 줄을 한 박스로) | full(화면 가로 가득)
     position: float = 20.0             # 화면 아래에서 자막 아랫면까지 (% of 높이)
     margin_x: float = 6.0              # 좌우 여백 (% of 너비)
     max_chars: int = 16                # 한 줄 최대 글자 수
@@ -90,6 +95,22 @@ def play_res(aspect: str, src_w: int | None, src_h: int | None):
 EFFECTS = {"none": "없음", "fade": "서서히 나타나기", "pop": "톡 튀어나오기", "zoom": "크게 들어오기",
            "blur": "흐릿하게 나타나기", "rise": "아래에서 올라오기 (낱말마다)"}
 BOX_SHAPES = {"rect": "네모 박스", "tape": "테이프 (찌글찌글한 띠)"}
+BOX_MODES = {"line": "줄마다", "block": "여러 줄을 한 박스로", "full": "화면 가로 가득"}
+BOX_DEFAULTS = {"box_height": 14.0, "box_width": 14.0, "box_round": 0.0, "box_mode": "line"}
+
+
+def drawn_box(st: "SubtitleStyle") -> bool:
+    """배경 박스를 도형으로 직접 그려야 하는지 (core.subfx). 기본 네모 박스는 ASS 박스(BorderStyle 3)로 충분하지만,
+    테이프·여백 조절·둥근 모서리·한 박스·가로 가득은 ASS 박스로 못 그린다."""
+    if not st.box:
+        return False
+    return st.box_shape == "tape" or any(getattr(st, f) != v for f, v in BOX_DEFAULTS.items())
+
+
+def box_pad(st: "SubtitleStyle", k: float = 1.0) -> tuple[float, float]:
+    """박스 여백 (좌우, 위아래) px. 높이·너비 14 = 지금까지의 네모 박스 여백 (글자 크기 × 0.18)."""
+    base = st.size * k * 0.18
+    return base * st.box_width / 14, base * st.box_height / 14
 ALIGNS = {"left": "왼쪽", "center": "가운데", "right": "오른쪽"}
 
 
@@ -110,8 +131,8 @@ def effect_tag(effect: str | None, st: SubtitleStyle | None = None) -> str:
 
 def _style_line(name: str, st: SubtitleStyle, play_w: int, play_h: int) -> str:
     k = play_h / REF_H
-    if st.box and st.box_shape == "tape":
-        # 테이프 띠는 도형으로 따로 그린다 (core.subfx) → 글자는 테두리·그림자 없이 띠 위에
+    if drawn_box(st):
+        # 테이프 띠·조절한 박스는 도형으로 따로 그린다 (core.subfx) → 글자는 테두리·그림자 없이 박스 위에
         border, outline, shadow = 1, 0.0, 0
         outline_c = back_c = ass_color(st.outline_color, 0.0)
     elif st.box:

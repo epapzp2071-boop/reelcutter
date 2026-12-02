@@ -15,7 +15,8 @@
    "fallback": {직접 받아야 하는 글꼴: 받기 전까지 대신 쓸 글꼴 안 이름},
    "no_install": [설치 없이 캡컷에서 되는 세트 id],
    "templates": {id: {"name", "desc", "intro"|"main"|"point": {"font", "size", "color", "stroke", "box", "box_alpha", "shadow",
-                                                              선택: "stroke_color", "position", "bold", "effect"}}},
+                                                              선택: "stroke_color", "position", "bold", "effect",
+                                                              배경: "box_h", "box_w", "box_round" (캡컷 숫자), "box_mode"}}},
    "downloads": {저장 파일 이름: 받을 주소 (zip 안 파일은 주소#안의 경로)},   core.fontpack
    "manual": {글꼴 안 이름: [표시 이름, 받는 곳]}}                         직접 받아야 하는 글꼴"""
 import json
@@ -101,6 +102,8 @@ def role_style(pack: dict, t: dict, role: str, fonts: dict, base: dict | None = 
              scale_x=100.0, scale_y=100.0, spacing=0.0, angle=0.0,
              box=bool(box), box_color=box or "#000000", box_opacity=float(t.get("box_alpha", 1.0)) if box else 0.6,
              box_shape="rect", outline_color=t.get("stroke_color") or "#000000",
+             box_height=float(t.get("box_h", 14.0)), box_width=float(t.get("box_w", 14.0)),
+             box_round=float(t.get("box_round", 0.0)), box_mode=t.get("box_mode") or "line",
              outline=round(cc_border_to_px(stroke, t["size"]), 1) if stroke else 0.0,
              shadow=round(max(1.0, em * 0.05), 1) if shadow else 0.0,
              shadow_opacity=round(min(1.0, shadow / 100 * 2.5), 2) if shadow else 0.5)
@@ -167,6 +170,11 @@ def role_from_style(style: dict, effect: str | None = None) -> dict:
     r = {"font": st.font_name, "size": cc, "color": st.color.upper(), "position": round(st.position, 1)}
     if st.box:
         r.update(box=st.box_color.upper(), box_alpha=round(st.box_opacity, 2))
+        for f, key, d in (("box_height", "box_h", 14.0), ("box_width", "box_w", 14.0), ("box_round", "box_round", 0.0)):
+            if getattr(st, f) != d:
+                r[key] = round(getattr(st, f), 1)
+        if st.box_mode != "line":
+            r["box_mode"] = st.box_mode
     elif st.outline > 0:
         r.update(stroke=round(px_border_to_cc(st.outline, cc), 1), stroke_color=st.outline_color.upper())
     if st.shadow > 0:

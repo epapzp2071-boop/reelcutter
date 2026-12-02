@@ -518,3 +518,9 @@ class ManualProvider:
 - `core/spans.py`: `clip_events(..., marks=True)`일 때만 화면 나누기 전에 글자 앞뒤에 표시(`\ue000`+번호 글자 … `\ue001`, 유니코드 개인 영역)를 넣는다. 줄 나누기·시간 나누기는 표시를 글자로 세지 않는다(`subtitles._vlen`). `build_ass_layers(spans=표)`가 표시 → `{\fn\fs\1c…}` 태그로 바꾸고, 끝나면 **바꾼 칸만 원래 스타일 값으로 되돌린다**(`\r`은 효과 애니메이션까지 풀어서 안 씀). 테이프·올라오기(subfx) 레이어는 표시를 지운다.
 - marks=True를 쓰는 곳: 내보내기(`export_clip`, SRT는 `spans.strip`), 타임라인 화면(payload `span_styles`, JS `spanMarkup`), 자막 목록 장면(`subtitle_frames`). 그 밖(`clip_subs`·캡컷 보내기)은 기본 marks=False라 글자만.
 - 타임라인 op: `sub_span`(t, n, style — 같은 글자면 합치고, 겹치는 꾸밈은 지우고 새로), `sub_span_del`(j). `LINE_MAPS`에 `line_spans`.
+
+## 15. 📦 배경 박스 조절 (2026-12-02)
+
+- `SubtitleStyle.box_height`·`box_width`(캡컷 배경 높이·너비, 14 = 기본 여백 = 글자 크기 × 0.18)·`box_round`(0~100)·`box_mode`(line | block | full). 기본값이면 예전처럼 ASS 박스(BorderStyle 3), 하나라도 바꾸면 `style.drawn_box` → `subfx.box_events`가 둥근 네모 도형(`round_rect`, 베지어 모서리)으로 그리고 글자는 테두리 없이 그 위에 (테이프와 같은 길). 테이프 띠도 높이·너비로 여백이 바뀐다.
+- 캡컷: `TextBackground(round_radius, height, width)` = 숫자 / 100. 템플릿: `box_h`·`box_w`·`box_round`·`box_mode`.
+- **화면 입력칸은 키에 지금 값을 넣어(`sty_box_height~14`) 매번 새로 그리고, 값은 입력칸 상태가 아닌 그냥 저장값(`sty_box_height`)으로 둔다.** 처음에 보통 키로 만들었더니 (꺼진 팝오버 안이라) 브라우저가 칸을 최솟값 0으로 만들어 열어 보기만 해도 0이 저장됐다 (§10의 '입력칸이 최솟값으로 새로 만들어짐'과 같은 문제).

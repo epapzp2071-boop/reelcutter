@@ -9,7 +9,7 @@ import zlib
 from functools import lru_cache
 from pathlib import Path
 
-from core.style import REF_H, SubtitleStyle, ass_bgr, ass_time, effect_tag
+from core.style import REF_H, SubtitleStyle, ass_bgr, ass_time, box_pad, drawn_box, effect_tag
 
 TAPE_STEP = 0.2            # 띠 가장자리를 다시 그리는 간격(초) — 찌글찌글 움직임
 TAPE_SHAPES = 5            # 번갈아 쓰는 모양 수
@@ -122,7 +122,7 @@ def tape_events(s: float, e: float, lines: list[str], st: SubtitleStyle, name: s
                 effect: str | None = None, wiggle: bool = True) -> list[str]:
     """줄마다 띠 하나. wiggle이면 TAPE_STEP마다 모양을 바꿔 가장자리가 찌글찌글 움직인다."""
     k, lh = geo["k"], geo["lh"]
-    pad_x, pad_y = st.size * k * 0.42, st.size * k * 0.10
+    pad_x, pad_y = st.size * k * 0.42 * st.box_width / 14, st.size * k * 0.10 * st.box_height / 14
     color, alpha = ass_bgr(st.box_color), _alpha(st.box_opacity * st.opacity)
     rot = f"\\frz{-st.angle:g}\\org({geo['x']:.0f},{geo['y']:.0f})" if st.angle else "\\frz0"
     cuts = [s]
@@ -145,6 +145,57 @@ def tape_events(s: float, e: float, lines: list[str], st: SubtitleStyle, name: s
             out.append(f"Dialogue: {z},{ass_time(a)},{ass_time(b)},{name},,0,0,0,,"
                        f"{{\\an5\\pos({cx:.0f},{cy:.0f}){rot}\\fscx100\\fscy100\\fsp0\\bord0\\shad0\\blur0"
                        f"\\1c&H{color}&\\1a&H{alpha}&{fx}\\p1}}{shape}{{\\p0}}")
+    return out
+
+
+# ── 조절한 네모 박스 (여백·둥근 모서리·한 박스·가로 가득) ─────────────────
+
+def round_rect(w: float, h: float, r: float) -> str:
+    """(0,0)~(w,h) 둥근 네모 (ASS 그리기 명령). r = 모서리 반지름."""
+    r = max(0.0, min(r, w / 2, h / 2))
+    if r < 0.5:
+        return f"m 0 0 l {w:.0f} 0 l {w:.0f} {h:.0f} l 0 {h:.0f}"
+    c = r * 0.4477                                          # 4분의 1 원을 베지어 곡선으로 (1 - 0.5523)
+    return (f"m {r:.1f} 0 l {w - r:.1f} 0 b {w - c:.1f} 0 {w:.1f} {c:.1f} {w:.1f} {r:.1f} "
+            f"l {w:.1f} {h - r:.1f} b {w:.1f} {h - c:.1f} {w - c:.1f} {h:.1f} {w - r:.1f} {h:.1f} "
+            f"l {r:.1f} {h:.1f} b {c:.1f} {h:.1f} 0 {h - c:.1f} 0 {h - r:.1f} "
+            f"l 0 {r:.1f} b 0 {c:.1f} {c:.1f} 0 {r:.1f} 0")
+
+
+def box_rects(lines: list[str], st: SubtitleStyle, geo: dict, play_w: int) -> list[tuple[float, float, float, float]]:
+    """박스 자리 [(왼쪽, 위, 너비, 높이)] — 줄마다 / 여러 줄을 한 박스로 / 화면 가로 가득."""
+    pad_x, pad_y = box_pad(st, geo["k"])
+    rows = [r for r, ln in zip(geo["rows"], lines) if strip_tags(ln).strip()]
+    if not rows:
+        return []
+    if st.box_mode == "line":
+        return [(r["cx"] - r["w"] / 2 - pad_x, r["top"] - pad_y, r["w"] + 2 * pad_x, r["bottom"] - r["top"] + 2 * pad_y)
+                for r in rows]
+    top, bottom = rows[0]["top"] - pad_y, rows[-1]["bottom"] + pad_y
+    if st.box_mode == "full":
+        return [(0.0, top, float(play_w), bottom - top)]
+    left = min(r["cx"] - r["w"] / 2 for r in rows) - pad_x
+    right = max(r["cx"] + r["w"] / 2 for r in rows) + pad_x
+    return [(left, top, right - left, bottom - top)]
+
+
+def box_events(s: float, e: float, lines: list[str], st: SubtitleStyle, name: str, z: int, geo: dict, play_w: int,
+               effect: str | None = None) -> list[str]:
+    color, alpha = ass_bgr(st.box_color), _alpha(st.box_opacity * st.opacity)
+    rot = f"\\frz{-st.angle:g}\\org({geo['x']:.0f},{geo['y']:.0f})" if st.angle else "\\frz0"
+    fx = _bar_effect(effect, True, True)
+    out = []
+    for x, y, w, h in box_rects(lines, st, geo, play_w):
+        r = st.box_round / 100 * min(w, h) / 2
+        if fx and ("fscx" in fx):                       # 크기 효과는 박스 가운데를 기준으로
+            pos = f"\\an5\\pos({x + w / 2:.0f},{y + h / 2:.0f})"
+            shape = round_rect(w, h, r)
+        else:
+            pos = f"\\an7\\pos({x:.0f},{y:.0f})"
+            shape = round_rect(w, h, r)
+        out.append(f"Dialogue: {z},{ass_time(s)},{ass_time(e)},{name},,0,0,0,,"
+                   f"{{{pos}{rot}\\fscx100\\fscy100\\fsp0\\bord0\\shad0\\blur0"
+                   f"\\1c&H{color}&\\1a&H{alpha}&{fx}\\p1}}{shape}{{\\p0}}")
     return out
 
 
@@ -202,8 +253,7 @@ def rise_events(s: float, e: float, lines: list[str], st: SubtitleStyle, name: s
 # ── 레이어 한 줄 → ASS 이벤트들 ─────────────────────────────────────
 
 def needs_fx(L: dict) -> bool:
-    st = L["style"]
-    return L.get("effect") == "rise" or (st.box and st.box_shape == "tape")
+    return L.get("effect") == "rise" or drawn_box(L["style"])
 
 
 def layer_events(s: float, e: float, text: str, L: dict, name: str, play_w: int, play_h: int) -> list[str]:
@@ -212,7 +262,8 @@ def layer_events(s: float, e: float, text: str, L: dict, name: str, play_w: int,
     lines = text.split("\\N")
     geo = layout(lines, st, play_w, play_h)
     tape = st.box and st.box_shape == "tape"
-    out = tape_events(s, e, lines, st, name, z, geo, effect) if tape else []
+    out = tape_events(s, e, lines, st, name, z, geo, effect) if tape else \
+        box_events(s, e, lines, st, name, z, geo, play_w, effect) if drawn_box(st) else []
     if effect == "rise":
         by_word = not L.get("raw") and not (st.box and not tape) and not st.angle
         out += rise_events(s, e, lines, st, name, z, geo, play_w, by_word)

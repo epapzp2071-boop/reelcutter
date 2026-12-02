@@ -253,15 +253,24 @@ function renderOverlay() {
     if (ol > 0) { const r = Math.max(0.6, ol); const sh = [];
       for (let a = 0; a < 16; a++) sh.push(`${(Math.cos(a / 8 * Math.PI) * r).toFixed(1)}px ${(Math.sin(a / 8 * Math.PI) * r).toFixed(1)}px 0 ${st.outline_color}`);
       shadow = `text-shadow:${sh.join(",")};`; }
-    const box = st.box ? `background:${hexA(st.box_color, st.box_opacity)};padding:${(size * 0.1).toFixed(1)}px ${(size * 0.35).toFixed(1)}px;` +
-      (st.box_shape === "tape" ? "clip-path:polygon(1% 8%,20% 2%,45% 9%,70% 1%,99% 7%,100% 50%,98% 93%,72% 99%,46% 91%,22% 98%,2% 92%,0 50%);" : "border-radius:2px;") : "";
+    // 배경 박스: 여백(높이·너비, 14 = 기본)·둥글기·범위(줄마다 / 한 박스 / 화면 가로 가득) — core.subfx와 같은 규칙
+    const tape = st.box_shape === "tape", bm = st.box_mode || "line";
+    const padY = size * (tape ? 0.10 : 0.18) * (st.box_height ?? 14) / 14, padX = size * (tape ? 0.42 : 0.18) * (st.box_width ?? 14) / 14;
+    const rad = (st.box_round || 0) / 100 * (size * 1.18 + 2 * padY) / 2;
+    const boxCss = st.box ? `background:${hexA(st.box_color, st.box_opacity)};padding:${padY.toFixed(1)}px ${padX.toFixed(1)}px;` +
+      (tape ? "clip-path:polygon(1% 8%,20% 2%,45% 9%,70% 1%,99% 7%,100% 50%,98% 93%,72% 99%,46% 91%,22% 98%,2% 92%,0 50%);" : `border-radius:${rad.toFixed(1)}px;`) : "";
+    const perLine = st.box && (tape || bm === "line"), full = st.box && !tape && bm === "full";
+    const outerBox = st.box && !perLine && !full ? boxCss : "";
+    const body = markup(text, st, k);
+    const inner = perLine ? `<span style="${boxCss}-webkit-box-decoration-break:clone;box-decoration-break:clone">${body}</span>` : body;
+    const lh = perLine ? (1.18 + 2 * padY / Math.max(1, size)).toFixed(2) : "1.18";
     const align = st.align === "left" ? "left" : st.align === "right" ? "right" : "center";
-    html += `<div style="position:absolute;left:${st.margin_x}%;right:${st.margin_x}%;bottom:${st.position}%;text-align:${align};` +
-      `transform:rotate(${st.angle}deg);transform-origin:50% 100%;opacity:${st.opacity}">` +
+    html += `<div style="position:absolute;left:${full ? 0 : st.margin_x}%;right:${full ? 0 : st.margin_x}%;bottom:${st.position}%;text-align:${align};` +
+      `transform:rotate(${st.angle}deg);transform-origin:50% 100%;opacity:${st.opacity};${full ? boxCss : ""}">` +
       `<span style="display:inline-block;font-family:'${st.font_name}','Malgun Gothic',sans-serif;font-size:${size.toFixed(1)}px;` +
-      `line-height:1.18;font-weight:${st.bold ? 800 : 400};font-style:${st.italic ? "italic" : "normal"};` +
+      `line-height:${lh};font-weight:${st.bold ? 800 : 400};font-style:${st.italic ? "italic" : "normal"};` +
       `text-decoration:${st.underline ? "underline" : "none"};color:${st.color};letter-spacing:${(st.spacing * k).toFixed(1)}px;` +
-      `transform:scaleX(${st.scale_x / st.scale_y});${shadow}${box}white-space:normal;word-break:keep-all;max-width:100%">${markup(text, st, k)}</span></div>`;
+      `transform:scaleX(${st.scale_x / st.scale_y});${shadow}${outerBox}white-space:normal;word-break:keep-all;max-width:100%">${inner}</span></div>`;
   }
   ov.innerHTML = html;
   const vtxt = vt === null ? "컷 (잘리는 부분)" : "릴스 " + fmt(vt, true);
@@ -581,6 +590,10 @@ function lookPanel(s) {
       그림자 ${num("lkShadow", st.shadow, 0.5, 0, 20)}</div>
     <div class="row"><label><input type="checkbox" id="lkBox" ${st.box ? "checked" : ""}> 배경 박스</label>
       <input type="color" id="lkBoxColor" value="${st.box_color}"> 불투명 ${num("lkBoxOp", st.box_opacity * 100, 5, 0, 100)}%</div>
+    <div class="row" title="캡컷 배경과 같은 숫자 (높이·너비 14 = 기본 여백)">박스 높이 ${num("lkBoxH", st.box_height ?? 14, 1, 0, 100)}
+      너비 ${num("lkBoxW", st.box_width ?? 14, 1, 0, 100)} 둥글기 ${num("lkBoxR", st.box_round || 0, 1, 0, 100)}
+      <select id="lkBoxMode">${[["line", "줄마다"], ["block", "한 박스"], ["full", "가로 가득"]].map(([v, n]) =>
+        `<option value="${v}" ${(st.box_mode || "line") === v ? "selected" : ""}>${n}</option>`).join("")}</select></div>
     <div class="row">위치(아래에서 %) ${num("lkPos", st.position, 1, 0, 95)} 효과 <select id="lkEffect">${effects}</select></div>
     <div class="row"><button id="lkReset" ${s.ov ? "" : "disabled"} title="이 자막만 바꾼 모양을 지우고 트랙 스타일로">↺ 트랙 스타일로</button>
       <button id="lkPush" ${s.ov ? "" : "disabled"} title="이 모양을 이 자막의 트랙 스타일(${s.layer ? "자막 레이어" : "기본 자막"})에 반영 — 같은 트랙의 모든 자막이 바뀝니다">⬆ 트랙 스타일에 반영</button>
@@ -603,6 +616,10 @@ function bindLook(s) {
   on("lkBox", x => ({box: x.checked}));
   on("lkBoxColor", x => ({box_color: x.value.toUpperCase()}));
   on("lkBoxOp", x => ({box_opacity: Math.max(0, Math.min(1, +x.value / 100))}));
+  on("lkBoxH", x => ({box_height: Math.max(0, Math.min(100, +x.value))}));
+  on("lkBoxW", x => ({box_width: Math.max(0, Math.min(100, +x.value))}));
+  on("lkBoxR", x => ({box_round: Math.max(0, Math.min(100, +x.value))}));
+  on("lkBoxMode", x => ({box_mode: x.value}));
   on("lkPos", x => ({position: +x.value}));
   on("lkEffect", x => ({effect: x.value}));
   $("lkReset").onclick = () => send({op: "sub_style", i: s.i, orig: orig(sel.i), style: null});
