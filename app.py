@@ -216,11 +216,22 @@ def open_project(item: dict):
     load_project()
 
 
+def workspace_missing_msg() -> str:
+    app_ = paths.cloud_app()
+    return (f"작업 저장 위치 `{paths.workspace()}`를 지금 열 수 없습니다. "
+            + (f"**{app_[0]}** 프로그램이 꺼져 있거나 로그인이 풀린 것 같습니다. " if app_ else
+               "클라우드 프로그램(구글 드라이브 등)이 꺼져 있거나, 드라이브가 연결되지 않은 것 같습니다. ")
+            + "켜고 폴더가 보이면 다시 불러오세요. (그 전에 불러오면 예전 작업 대신 빈 작업이 만들어질 수 있어 막아 두었습니다.)")
+
+
 def load_project():
     """불러오기 버튼 콜백 (위젯이 그려지기 전에 실행되므로 입력칸 값을 바꿀 수 있다)."""
     vp = Path(S.video_path.strip().strip('"'))
     if not vp.is_file():
         S.load_msg = ("error", "영상 파일을 찾을 수 없습니다.")
+        return
+    if not paths.workspace_ready():                     # 클라우드 작업 폴더가 꺼져 있음 → 예전 작업을 못 읽고 빈 작업이 생긴다
+        S.load_msg = ("error", workspace_missing_msg())
         return
     try:
         with st.spinner("영상 정보와 음량 곡선을 계산하는 중… (처음 한 번만)"):
@@ -244,8 +255,13 @@ def load_project():
     for k in ("hl_error", "selected_hl", "preview", "last_export", "sty_loaded"):
         S.pop(k, None)
     other = pj.other_editor()                           # 저장하기 전에 확인 (저장하면 이 PC로 바뀜)
+    try:
+        pj.save()
+    except OSError as e:                                 # 저장 위치가 그새 사라짐 (클라우드 꺼짐 등)
+        S.load_msg = ("error", workspace_missing_msg() if not paths.workspace_ready()
+                      else f"작업을 저장하지 못했습니다: {e}")
+        return
     S.project, S.info, S.curve, S.subs = pj, info, curve, subs
-    pj.save()
     msg = f"불러옴: {vp.name} ({fmt_dur(info['duration'])}, 자막 {len(subs)}줄)"
     if pj.moved_from or pj.relocated:
         msg += f"\n\n다른 위치·다른 PC의 작업을 이어받았습니다. 파일 경로 {pj.relocated}개를 이 PC 위치로 고쳤습니다."
@@ -700,7 +716,23 @@ with st.sidebar:
                 S[key] = str(Path(p))
         st.text_input(label + " 경로", key=key)
 
-    st.button("불러오기", type="primary", width="stretch", on_click=load_project)
+    if not paths.workspace_ready():
+        st.error(workspace_missing_msg())
+        app_ = paths.cloud_app()
+        c1 = c2 = st                                   # 사이드바가 좁아 위아래로
+        if app_ and c1.button(f"☁️ {app_[0]} 켜기", width="stretch",
+                              help="켠 뒤 드라이브가 보일 때까지 10~30초쯤 걸립니다. 그다음 '다시 확인'을 누르세요."):
+            try:
+                subprocess.Popen([str(app_[1])], shell=str(app_[1]).lower().endswith(".bat"),
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                S.load_msg = ("ok", f"{app_[0]}를 켰습니다. 드라이브가 보이면 '다시 확인'을 누르세요.")
+            except OSError as e:
+                S.load_msg = ("error", f"{app_[0]}를 켜지 못했습니다: {e}. 시작 메뉴에서 직접 켜 주세요.")
+        if c2.button("🔄 다시 확인", width="stretch"):
+            S.pop("load_msg", None)
+            st.rerun()
+    st.button("불러오기", type="primary", width="stretch", on_click=load_project,
+              disabled=not paths.workspace_ready())
     projects = list_projects()
     if projects:
         with st.expander(f"📂 작업 목록에서 열기 ({len(projects)}개)", expanded=not project()):

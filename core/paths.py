@@ -30,6 +30,28 @@ def is_custom_workspace() -> bool:
     return workspace().resolve() != default_workspace().resolve()
 
 
+def workspace_ready() -> bool:
+    """작업 폴더(또는 그 바로 위 폴더)가 지금 열리는지. 클라우드 폴더는 그 프로그램(구글 드라이브 등)이 꺼져 있으면
+    드라이브째 사라진다 (예: G:\\내 드라이브가 없음) — 그때 새 작업을 만들거나 저장하면 안 된다."""
+    ws = workspace()
+    return ws.is_dir() or ws.parent.is_dir()
+
+
+def cloud_app(ws: Path | None = None) -> tuple[str, Path] | None:
+    """작업 폴더가 있는 클라우드 프로그램을 켜는 파일: (이름, 경로). 모르면 None."""
+    s = str(ws or workspace()).lower()
+    pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    cands = []
+    if "드라이브" in s or ("drive" in s and "onedrive" not in s):
+        cands.append(("구글 드라이브", pf / "Google" / "Drive File Stream" / "launch.bat"))
+    if "onedrive" in s:
+        cands += [("원드라이브", local / "Microsoft" / "OneDrive" / "OneDrive.exe"), ("원드라이브", pf / "Microsoft OneDrive" / "OneDrive.exe")]
+    if "dropbox" in s:
+        cands.append(("드롭박스", pf / "Dropbox" / "Client" / "Dropbox.exe"))
+    return next(((n, p) for n, p in cands if p.is_file()), None)
+
+
 def cache_root() -> Path:
     """다시 만들 수 있는 파일(미리보기·음량 분석 등) 위치. 기본 작업 위치면 예전처럼 작업 폴더 안."""
     v = os.environ.get(CACHE_KEY, "").strip().strip('"')
