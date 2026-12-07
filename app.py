@@ -32,7 +32,7 @@ from core.project import (delete_layer_preset, delete_style_preset, load_default
 from core.style import ALIGNS, BOX_DEFAULTS, BOX_MODES, BOX_SHAPES, EFFECTS, SubtitleStyle, style_wiped, list_fonts, read_font_faces
 from core.subtitles import Sub, SubtitleError, fmt_time, read_srt, split_for_reels
 from core.capcut_export import CapCutError, default_draft_dir, export_capcut
-from core import fontpack, spans, sub_templates
+from core import fontpack, learn, spans, sub_templates
 from core.capcut_import import cuts_of_keeps, import_draft, keep_markup, list_drafts, replace_subtitles, text_position
 from core.compose import Ending, Insert, Overlay, Plan, from_dicts, is_image
 from core.export import clip_events, clip_subs, layer_list, line_key, line_layer_id, media_info_any
@@ -693,11 +693,46 @@ def cloud_panel():
                     "- 자막 폰트는 클라우드로 옮겨지지 않습니다. 다른 PC에도 같은 폰트를 설치하세요.")
 
 
+def learned() -> dict:
+    """내 편집 학습 결과 (core.learn). 제작 기록이 새로 생겼으면 다시 배운다 (몇 초)."""
+    try:
+        return learn.refresh()
+    except Exception:                                   # 학습이 실패해도 편집은 그대로
+        return {}
+
+
+def learn_panel():
+    """처음 자동으로 만든 것과 최종으로 내보낸 것을 비교해 배운 것 — 다음부터 처음부터 그렇게 만든다."""
+    st.caption("지금까지 내보낸 릴스(제작 기록)와 원래 자막(SRT)을 비교해, 매번 손으로 고친 것을 배웁니다. "
+               "새로 받는 후보에는 배운 배속·템포가 처음부터 들어가고, AI 추천에는 실제로 만든 릴스를 참고 자료로 보냅니다. "
+               "자막은 ⚡ 템포 칸의 '🧠 배운 대로 자막 다듬기'로 한 번에 고칩니다. 새로 내보낼 때마다 저절로 다시 배웁니다.")
+    if not paths.workspace_ready():
+        st.warning("작업 저장 위치를 열 수 없어 배울 수 없습니다.")
+        return
+    if st.button("🔄 지금 다시 배우기"):
+        with st.spinner("제작 기록과 자막을 비교하는 중…"):
+            try:
+                learn.save(learn.learn())
+            except OSError as e:
+                st.error(f"배운 내용을 저장하지 못했습니다: {e}")
+    prof = learned()
+    if not prof or not prof.get("exports"):
+        st.info("아직 배울 기록이 없습니다. 릴스를 몇 편 내보내면 배웁니다.")
+        return
+    for line in learn.summary(prof):
+        st.markdown("- " + line)
+    with st.expander("AI 추천에 함께 보내는 참고 자료"):
+        st.code(learn.guide_text(prof) or "(없음)", language=None, wrap_lines=True)
+    st.caption(f"배운 내용: `{learn.profile_path()}` (git에 올리지 않음, 클라우드 작업 폴더면 다른 PC와 공유)")
+
+
 def page_history():
     st.header("③ 제작 기록 · 정리")
-    t1, t2, t3 = st.tabs(["🎬 제작 기록", "🧹 캐시 정리", "☁️ 클라우드 연동"])
+    t1, t4, t2, t3 = st.tabs(["🎬 제작 기록", "🧠 내 편집 학습", "🧹 캐시 정리", "☁️ 클라우드 연동"])
     with t1:
         history_list()
+    with t4:
+        learn_panel()
     with t2:
         cache_panel()
     with t3:
@@ -778,7 +813,13 @@ missing_files_panel()
 # ── 템포(마 제거): 릴스마다 ─────────────────────────────────────────
 
 TEMPO_ORDER = ["natural", "fast", "faster", "custom"]
-TEMPO_LABELS = {**{k: v["label"] for k, v in tempo.PRESETS.items()}, "custom": "직접 조절"}
+TEMPO_LABELS = {**{k: v["label"] for k, v in tempo.PRESETS.items()}, "custom": "직접 조절", "learned": "🧠 내 스타일"}
+
+
+def learned_tempo():
+    """배운 템포 (내보낸 릴스들에서). 없으면 None."""
+    d = learn.tempo_dict(learn.load())
+    return tempo.Tempo.from_dict(d) if d else None
 
 
 def get_clip(sel: str) -> dict:
@@ -797,7 +838,7 @@ def clip_tempo(clip: dict):
         return tempo.Tempo.from_dict(clip["tempo"])
     if clipstate.cut_mode({**clip, "keeps": None}, bool(project().cuts)) is CutMode.LEGACY:
         return None
-    return tempo.Tempo.from_preset(tempo.DEFAULT_PRESET)
+    return learned_tempo() or tempo.Tempo.from_preset(tempo.DEFAULT_PRESET)
 
 
 def srt_subs() -> list[tuple]:
@@ -869,6 +910,24 @@ def _strip_fillers(sel: str, seg_s: float, seg_e: float):
     S.retime_msg = ("ok", f"말버릇 {n}개를 자막에서 뺐습니다. 그 말소리도 템포에서 잘립니다{note}.")
 
 
+def _learned_clean(sel: str, seg_s: float, seg_e: float):
+    """🧠 배운 대로 자막 다듬기: 따옴표 빼기·자주 지운 말버릇·반복해서 고친 낱말 (core.learn)."""
+    cur = active_subs()
+    new, changes = learn.clean_subs(cur, learned(), seg_s, seg_e)
+    if not changes:
+        S.retime_msg = ("info", "이 구간 자막에 배운 대로 고칠 곳이 없습니다.")
+        return
+    push_undo("배운 대로 자막 다듬기", sel)
+    project().set_subtitles(new)
+    _carry_line_maps(cur, active_subs())
+    _reset_after_subs()
+    S.sub_ver = S.get("sub_ver", 0) + 1
+    undo_done()
+    ex = " · ".join(f"「{a}」→「{b}」" for _, a, b in changes[:3])
+    S.retime_msg = ("ok", f"자막 {len(changes)}줄을 배운 대로 다듬었습니다: {ex}" + (" …" if len(changes) > 3 else "")
+                    + " (마음에 안 들면 ↩️ 되돌리기)")
+
+
 def _reset_after_subs():
     save()
     for k in [k for k in S if isinstance(k, str) and k.startswith(("sub_editor_", "sty_sample_"))]:
@@ -886,7 +945,9 @@ def _drop_keeps(sel: str):
 
 def _tempo_preset(sel: str, key: str):
     name = S.get(key)
-    if name and name != "custom":
+    if name == "learned" and learned_tempo():
+        _tempo_changed(sel, learned_tempo())
+    elif name and name not in ("custom", "learned"):
         _tempo_changed(sel, tempo.Tempo.from_preset(name))
 
 
@@ -922,6 +983,14 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
                    "자막에서 지운 앞말(예: '그래요')은 건너뜁니다. 자막 싱크가 안 맞을 때 누르세요.")
     undo_button(r2, f"undo_tempo_{sel}")
     f1, f2 = st.columns([3, 2], vertical_alignment="center")
+    sp = (learned().get("subs") or {})
+    if sp.get("strip_quotes") or sp.get("fillers") or sp.get("fixes"):
+        f2.button("🧠 배운 대로 자막 다듬기", key=f"learned_clean_{sel}", on_click=_learned_clean,
+                  args=(sel, seg_s, seg_e), width="stretch",
+                  help="지금까지 자막을 고친 방식대로: "
+                       + ", ".join(x for x in ["따옴표 빼기" if sp.get("strip_quotes") else "",
+                                               ("말버릇 " + "·".join(sp.get("fillers") or [])) if sp.get("fillers") else "",
+                                               f"자주 고친 낱말 {len(sp.get('fixes') or {})}개" if sp.get("fixes") else ""] if x))
     f1.button("🧹 말버릇 지우기 (이제.. · 그.. · 어 · 음)", key=f"filler_{sel}", on_click=_strip_fillers,
               args=(sel, seg_s, seg_e),
               help="이 구간 자막에서 길게 늘인 말('이제..', '그..' 처럼 자막에 ..이 붙은 말)과 '어', '음' 같은 소리를 뺍니다. "
@@ -931,8 +1000,10 @@ def tempo_panel(clip: dict, sel: str, seg_s: float, seg_e: float):
         st.info("이 릴스는 예전 방식(전체 영상에 같은 기준으로 자른 무음 컷)을 쓰고 있습니다. "
                 "아래에서 세기를 고르면 이 릴스만의 템포로 바뀝니다.")
     pk = f"tempo_preset_{sel}_{ver}"
-    st.segmented_control("세기", TEMPO_ORDER, default=None if t is None else t.preset, key=pk,
-                         format_func=TEMPO_LABELS.get, on_change=_tempo_preset, args=(sel, pk))
+    order = (["learned"] if learned_tempo() else []) + TEMPO_ORDER
+    st.segmented_control("세기", order, default=None if t is None or t.preset not in order else t.preset, key=pk,
+                         format_func=TEMPO_LABELS.get, on_change=_tempo_preset, args=(sel, pk),
+                         help="🧠 내 스타일 = 지금까지 내보낸 릴스에서 배운 템포 (③ 제작 기록 → 🧠 내 편집 학습)")
     cur = t or tempo.Tempo.from_preset("natural")
     with st.expander("직접 조절", expanded=t is not None and t.preset == "custom"):
         keys = {f: f"tempo_{f}_{sel}_{ver}" for f in ("threshold_db", "min_silence", "padding", "sub_gaps",
@@ -1056,6 +1127,7 @@ def delete_candidate(hid):
 def apply_result(items, add: bool):
     """add=True: 지금 후보는 그대로 두고 새 후보만 뒤에 붙인다 (겹치는 것은 버림)."""
     S.pop("hl_error", None)
+    items = learn.apply_to_candidates(items, learned(), project().duration if project() else None)
     if add and pj.highlights:
         pj.highlights, added, dropped = highlights.merge_new(pj.highlights, items)
         S.hl_msg = (("ok", f"새 후보 {added}개를 추가했습니다 (지금 {len(pj.highlights)}개)."
@@ -1115,7 +1187,7 @@ def page_highlights():
                 items = highlights.recommend(
                     p, subs, duration, min_len, max_len,
                     progress=lambda n, m: bar.progress((n - 1) / m, f"요청 중… ({n}/{m} 조각)"),
-                    existing=existing, focus=focus)
+                    existing=existing, focus=focus, guide=learn.guide_text(learned()))
                 bar.empty()
                 apply_result(items, add)
                 st.rerun()
@@ -1127,7 +1199,8 @@ def page_highlights():
             st.code(S.hl_error[-1500:], language=None)
             st.button("복사·붙여넣기로 계속하기", on_click=lambda: S.update(provider="manual", hl_error=None))
     else:
-        prompts = highlights.manual_prompts(subs, min_len, max_len, existing=existing, focus=focus)
+        prompts = highlights.manual_prompts(subs, min_len, max_len, existing=existing, focus=focus,
+                                            guide=learn.guide_text(learned()))
         st.markdown("**①** 아래 프롬프트를 복사(상자 오른쪽 위 아이콘) → **②** [claude.ai 열기](https://claude.ai/new) 에 "
                     "붙여넣고 전송 → **③** 받은 답을 그대로 아래 칸에 붙여넣기 → **④** 불러오기")
         pasted = []

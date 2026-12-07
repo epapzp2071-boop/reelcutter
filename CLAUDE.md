@@ -524,3 +524,11 @@ class ManualProvider:
 - `SubtitleStyle.box_height`·`box_width`(캡컷 배경 높이·너비, 14 = 기본 여백 = 글자 크기 × 0.18)·`box_round`(0~100)·`box_mode`(line | block | full). 기본값이면 예전처럼 ASS 박스(BorderStyle 3), 하나라도 바꾸면 `style.drawn_box` → `subfx.box_events`가 둥근 네모 도형(`round_rect`, 베지어 모서리)으로 그리고 글자는 테두리 없이 그 위에 (테이프와 같은 길). 테이프 띠도 높이·너비로 여백이 바뀐다.
 - 캡컷: `TextBackground(round_radius, height, width)` = 숫자 / 100. 템플릿: `box_h`·`box_w`·`box_round`·`box_mode`.
 - **화면 입력칸은 키에 지금 값을 넣어(`sty_box_height~14`) 매번 새로 그리고, 값은 입력칸 상태가 아닌 그냥 저장값(`sty_box_height`)으로 둔다.** 처음에 보통 키로 만들었더니 (꺼진 팝오버 안이라) 브라우저가 칸을 최솟값 0으로 만들어 열어 보기만 해도 0이 저장됐다 (§10의 '입력칸이 최솟값으로 새로 만들어짐'과 같은 문제).
+
+## 16. 🧠 내 편집 학습 (2026-12-07)
+
+- `core/learn.py`: 작업 폴더의 모든 `history.json`(릴스마다 가장 최근 기록, `auto` 제외)과 `project.json`을 읽어 배운다. 무게 = 0.5^(지난 날 / 45). 숫자는 가중 중앙값, 켜고 끄는 칸·배속은 가중 최빈값. 내보낸 릴스 3편 미만이면 템포·배속은 배우지 않는다.
+- 자막: 원래 SRT와 `subtitles_edited`를 **내보낸 구간 안에서만** 부호를 뺀 낱말로 맞춰 비교 → 따옴표만 뺀 낱말(3곳 이상 & 절반 이상이면 규칙), 두 번 이상 지운 짧은 말(말버릇), 세 번 이상 똑같이 고친 낱말. `clean_subs`는 말버릇을 줄 앞·뒤에서만 지운다.
+- 적용: `apply_result` → `apply_to_candidates`(ai_start·ai_end 저장, 경계 차이·배속·템포 `preset: "learned"`), `clip_tempo` 기본값 = 배운 템포, AI 요청 앞에 `guide_text`(실제로 만든 후보·안 만든 후보·길이). `learned()`는 제작 기록이 학습보다 새로우면 다시 배운다(`refresh`, 몇 초).
+- AI가 처음 준 구간 경계는 이 기능 전에는 남지 않아 `shift`는 새 후보가 쌓인 뒤부터 배운다 (3편 이상).
+- 앱 함수 순서 주의: `page_history()`가 파일 중간에서 실행되므로 거기서 쓰는 함수(`learned`, `learn_panel`)는 그보다 위에 둔다.

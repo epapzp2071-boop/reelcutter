@@ -125,9 +125,9 @@ EXTRA_RULES = """
 - 새로 고를 만한 구간이 적으면 적게 골라도 됩니다(최소 1개)."""
 
 
-def request_header(existing: list[dict] | None = None, focus: str = "") -> str:
-    """자막 앞에 붙이는 안내: 원하는 주제 + 이미 고른 후보(겹치지 말 것)."""
-    parts = []
+def request_header(existing: list[dict] | None = None, focus: str = "", guide: str = "") -> str:
+    """자막 앞에 붙이는 안내: 원하는 주제 + 이미 고른 후보(겹치지 말 것) + 이 채널에서 실제로 만든 것(core.learn)."""
+    parts = [guide.strip()] if guide.strip() else []
     if focus.strip():
         parts.append(f"# 원하는 주제\n이 주제·키워드와 관련된 구간을 우선해서 골라 주세요: {focus.strip()}")
     if existing:
@@ -166,13 +166,13 @@ def build_requests(subs: list[Sub], max_chars: int, header: str = "") -> list[st
 
 
 def recommend(provider, subs: list[Sub], duration: float | None, min_len: float = 15, max_len: float = 60,
-              progress=None, existing: list[dict] | None = None, focus: str = "") -> list[dict]:
+              progress=None, existing: list[dict] | None = None, focus: str = "", guide: str = "") -> list[dict]:
     """provider.complete_json으로 후보를 받아 검증·후처리. 조각마다 스키마 실패 시 1회 재요청.
     existing이 있으면 그 구간·주제를 피한 새 후보를 받는다 (합치기는 merge_new)."""
     if not subs:
         raise LLMError("자막이 없습니다. SRT 파일을 먼저 불러오세요.")
     system, schema = load_prompt(min_len, max_len) + (EXTRA_RULES if existing else ""), load_schema()
-    texts = build_requests(subs, provider.max_input_chars, request_header(existing, focus))
+    texts = build_requests(subs, provider.max_input_chars, request_header(existing, focus, guide))
     items = []
     for n, text in enumerate(texts, 1):
         if progress:
@@ -188,12 +188,12 @@ def recommend(provider, subs: list[Sub], duration: float | None, min_len: float 
 
 
 def manual_prompts(subs: list[Sub], min_len: float = 15, max_len: float = 60, max_chars: int = 150_000,
-                   existing: list[dict] | None = None, focus: str = "") -> list[str]:
+                   existing: list[dict] | None = None, focus: str = "", guide: str = "") -> list[str]:
     from core.llm.manual import ManualProvider
     mp = ManualProvider()
     system, schema = load_prompt(min_len, max_len) + (EXTRA_RULES if existing else ""), load_schema()
     return [mp.build_prompt(system, t, schema)
-            for t in build_requests(subs, max_chars, request_header(existing, focus))]
+            for t in build_requests(subs, max_chars, request_header(existing, focus, guide))]
 
 
 def from_manual(pasted: list[str], subs: list[Sub], duration: float | None,
